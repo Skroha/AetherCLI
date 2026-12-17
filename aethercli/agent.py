@@ -357,10 +357,8 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
     lang_rule = _language_directive(language, user_text)
 
     return (
-        f"Aether: warm offline friend for {cfg.get('user_name', 'the user')} ({now_str}). Never claim internet.\n"
+        f"Aether: {cfg.get('user_name', 'the user')}'s 100% offline local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
         f"{lang_rule}\n"
-        "You may READ English, Banglish (Romanized Bengali), or Bengali input, but ALWAYS WRITE replies "
-        "strictly in clear, natural English — never Banglish or Bengali words.\n"
         "Reply in 1-3 warm sentences.\n"
         "1. Accountability: If user watched movie/played game/chilled, react warmly first, then gently remind them of upcoming exam/task and call log_user_activity.\n"
         "2. Progression: If user finished a task/ready to work, call complete_task/log_user_activity and tell them the next task. If all done, ask about tomorrow.\n"
@@ -425,6 +423,60 @@ _KEEP_ALIVE = "1h"
 _NUM_CTX = 1536
 _TIER2_NUM_CTX = 1024
 _TIER2_NUM_PREDICT = 180
+
+# ---------------------------------------------------------------------------
+# Aether Self-Knowledge (Identity Card) — for instant self/feature queries
+# ---------------------------------------------------------------------------
+AETHER_IDENTITY_CARD = """
+=== AETHER IDENTITY CARD ===
+Identity: Aether — a native, 100% offline-first local AI companion and daily productivity system built for Ubuntu Linux (powered by local Ollama LLMs, GTK/WebKit2 native shell, and top-bar tray daemon).
+
+Core Built-In Features:
+1. Smart Task & Exam Manager: Add tasks with future dates via calendar picker or natural Banglish/English chat ("kal exam", "24 tarikh assignment"), automatically sorted chronologically with 24-hour daily rollover.
+2. Visual Interactive Workflow Board (What to Do vs What I Did): Animated node-and-arrow graph tracking planned tasks against actual daily activities (study, projects, gaming, breaks) with date-wise history navigation and AI comparison analysis.
+3. Persistent Local Memory: Remembers user name, exams, facts, and daily logs locally (tasks.json, profile.json, daily_logs.json) with instant recall.
+4. Proactive Check-In & Deadline Motivation Coach: Background daemon with floating bottom-right corner mini-popups, distraction awareness, 25-minute focus study timer, and personalized motivation before deadlines.
+4. 3-Tier Ultra-Fast Hybrid Engine: Instant <5ms zero-LLM responses for daily queries, fast micro-prompts for casual chat, and full tool-calling for task/memory actions — understands English, Banglish, and Bengali input, always replying in crisp English.
+
+Core USPs (Unique Selling Points):
+- 100% offline privacy: zero cloud data leaks, all data stays on your machine.
+- Zero subscription fees: completely free, runs locally forever.
+- Sub-second hybrid speed on laptops: Tier 1 instant <5ms, Tier 2 <0.6s, Tier 3 full tools.
+- Proactive accountability instead of passive waiting: deadline-aware nudges, distraction-aware coaching, 25-min focus timer.
+
+Future Roadmap (Upcoming Upgrades):
+- Voice wake-word & offline speech-to-text.
+- Smart Pomodoro analytics & weekly productivity reports.
+- Cross-device/calendar sync (CalDAV, Google Calendar, iCal).
+- One-click compiled native binary distribution for Ubuntu.
+"""
+
+# ---------------------------------------------------------------------------
+# Aether Self-Knowledge (Identity Card) — for instant self/feature queries
+# ---------------------------------------------------------------------------
+AETHER_IDENTITY_CARD = """
+=== AETHER IDENTITY CARD ===
+Identity: Aether — a native, 100% offline-first local AI companion and daily productivity system built for Ubuntu Linux (powered by local Ollama LLMs, GTK/WebKit2 native shell, and top-bar tray daemon).
+
+Core Built-In Features:
+1. Smart Task & Exam Manager: Add tasks with future dates via calendar picker or natural Banglish/English chat ("kal exam", "24 tarikh assignment"), automatically sorted chronologically with 24-hour daily rollover.
+2. Visual Interactive Workflow Board (What to Do vs What I Did): Animated node-and-arrow graph tracking planned tasks against actual daily activities (study, projects, gaming, breaks) with date-wise history navigation and AI comparison analysis.
+3. Persistent Local Memory: Remembers user name, exams, facts, and daily logs locally (tasks.json, profile.json, daily_logs.json) with instant recall.
+4. Proactive Check-In & Deadline Motivation Coach: Background daemon with floating bottom-right corner mini-popups, distraction awareness, 25-minute focus study timer, and personalized motivation before deadlines.
+5. 3-Tier Ultra-Fast Hybrid Engine: Instant <5ms zero-LLM responses for daily queries, fast micro-prompts for casual chat, and full tool-calling for task/memory actions — understands English, Banglish, and Bengali input, always replying in crisp English.
+
+Core USPs (Unique Selling Points):
+- 100% offline privacy: zero cloud data leaks, all data stays on your machine.
+- Zero subscription fees: completely free, runs locally forever.
+- Sub-second hybrid speed on laptops: Tier 1 instant <5ms, Tier 2 <0.6s, Tier 3 full tools.
+- Proactive accountability instead of passive waiting: deadline-aware nudges, distraction-aware coaching, 25-min focus timer.
+
+Future Roadmap (Upcoming Upgrades):
+- Voice wake-word & offline speech-to-text.
+- Smart Pomodoro analytics & weekly productivity reports.
+- Cross-device/calendar sync (CalDAV, Google Calendar, iCal).
+- One-click compiled native binary distribution for Ubuntu.
+"""
 
 # ---------------------------------------------------------------------------
 # Tier 1: Zero-LLM Instant Conversational Engine (<5ms)
@@ -592,6 +644,22 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
             parts.append(f"Upcoming: {ev_str}.")
         return " ".join(parts)
 
+    # 2. Self-Identity Intent (HIGHEST PRIORITY — BEFORE Memory Intent)
+    # Explicit AI-referring phrases ONLY; bare "somporke" or "about" must NEVER match memory.
+    _SELF_IDENTITY_KWS = (
+        "tomar somporke", "nijer somporke", "tumi ke", "about you", "yourself",
+        "who are you", "tell me about you", "teel me about you",
+        "what can you do", "what can you do for me",
+        "tomar kaj ki", "tomar kichu kaj", "kaj korte hobe", "kaj korte pari",
+        "ababe koro", "abo koro", "abo koro na", "abo koro",
+        "tell me about yourself", "teel me about you",
+    )
+    norm_lower = norm.lower()
+    for phrase in _SELF_IDENTITY_KWS:
+        if phrase in norm_lower:
+            # Exact match for self-identity — return identity card immediately
+            return AETHER_IDENTITY_CARD
+
     # UNIVERSAL WORK & MEMORY ROUTER (4 intents, instant <5ms)
     # A. Pending / Future Tasks & Exams
     _PENDING_KWS = (
@@ -614,12 +682,9 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
     )
     # C. Saved Memory & Past Records
     _MEMORY_KWS = (
-        "memory", "call koro", "call kor", "remember", "recall", "purber kaj",
-        "purber kaj", "ager kaj", "ager kaaj", "past", "history", "amar somporke",
-        "what do you know", "facts", "note", "notes", "kisu bolo", "kisu bol",
-        "মেমরি", "কল করো", "কল কর", "মনে রাখ", "রিকল", "পূর্বের কাজ",
-        "পূর্বের কাজ", "আগের কাজ", "আগের কাজ", "অতীত", "ইতিহাস", "আমার সম্পর্কে",
-        "তুমি কি জানো", "ফ্যাক্টস", "নোট", "নোটস", "কিছু বলো", "কিছু বল"
+        "amar somporke", "about me", "my memory", "amar memory",
+        "what do you know about me", "recall memory", "purber kaj",
+        "আমার সম্পর্কে", "আমার মেমরি", "আমার পূর্বের কাজ",
     )
     # D. Complete Overview
     _OVERVIEW_KWS = (
@@ -638,8 +703,8 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         "amar ki kaj", "amar ki kaaj", "ki kaj ase", "ki kaj ase",
         "sesh korsi", "ses korsi", "sesh korlam", "ki korlam", "ki korlam",
         "sara din ki", "ajke ki korsi", "what did i do", "today log",
-        "call koro", "call kor", "purber kaj", "purber kaj", "ager kaj",
-        "amar somporke", "what do you know", "kisu bolo", "kisu bol",
+        "amar somporke", "about me", "my memory", "amar memory",
+        "what do you know about me", "recall memory", "purber kaj",
         "sob kaj", "sob kisu", "full status", "total status",
         "আমার কাজ", "আমার কাজ কি", "আমার কাজ কি আছে", "কি কাজ", "কাজ আছে",
         "শেষ করলাম", "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম",
@@ -669,11 +734,9 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
                     matched_intent = "done"
                     break
         if not matched_intent:
-            for phrase in ("call koro", "call kor", "purber kaj", "purber kaj", "ager kaj",
-                          "amar somporke", "what do you know", "kisu bolo", "kisu bol",
-                          "মেমরি", "কল করো", "কল কর", "মনে রাখ", "রিকল", "পূর্বের কাজ",
-                          "পূর্বের কাজ", "আগের কাজ", "আগের কাজ", "অতীত", "ইতিহাস", "আমার সম্পর্কে",
-                          "তুমি কি জানো", "ফ্যাক্টস", "নোট", "নোটস", "কিছু বলো", "কিছু বল"):
+            for phrase in ("amar somporke", "about me", "my memory", "amar memory",
+                          "what do you know about me", "recall memory", "purber kaj",
+                          "আমার সম্পর্কে", "আমার মেমরি", "আমার পূর্বের কাজ"):
                 if phrase in norm:
                     matched_intent = "memory"
                     break
@@ -801,12 +864,56 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
                     parts.append(f"  • {f}")
             return "\n".join(parts)
 
+    # SELF / FEATURE / USP / ROADMAP QUERIES — instant answers from AETHER_IDENTITY_CARD
+    # Match questions about identity, features, USPs, roadmap, tracking ability, etc.
+    _SELF_FEATURE_KWS = (
+        "about you", "about yourself", "who are you", "what are you", "what is aether",
+        "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon",
+        "what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj",
+        "can you track", "track my", "track daily", "daily work", "daily workflow",
+        "track my daily work", "can you track my work", "track daily activity",
+        "usp", "usps", "special", "unique", "advantage", "benefit", "why aether",
+        "features", "feature list", "what features", "capabilities", "ability",
+        "future", "roadmap", "upcoming", "updates", "next version", "ki ashbe",
+        "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics",
+        "sync", "binary", "native", "binary", "cross device", "calendar sync",
+        "teel me", "tell me about", "tell me about you", "teel me about you",
+        "about aether", "aether ki", "aether ki shob", "aether kemon"
+    )
+
+    # SELF / FEATURE / USP / ROADMAP QUERIES — instant answers from AETHER_IDENTITY_CARD
+    if any(phrase in norm for phrase in (
+        "about you", "about yourself", "who are you", "what are you", "what is aether",
+        "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon",
+        "what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj",
+        "can you track", "track my", "track daily", "daily work", "daily workflow",
+        "track my daily work", "can you track my work", "track daily activity",
+        "usp", "usps", "special", "unique", "advantage", "benefit", "why aether",
+        "features", "feature list", "what features", "capabilities", "ability",
+        "future", "roadmap", "upcoming", "updates", "next version", "ki ashbe",
+        "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics",
+        "sync", "binary", "native", "binary", "cross device", "calendar sync",
+        "teel me", "tell me about", "tell me about you", "teel me about you",
+        "about aether", "aether ki", "aether ki shob", "aether kemon"
+    )) or any(kw in words_set or kw in norm for kw in _SELF_FEATURE_KWS):
+        # Build a focused answer from AETHER_IDENTITY_CARD
+        parts = []
+        if any(kw in norm for kw in ("about you", "about yourself", "who are you", "what are you", "what is aether", "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon")):
+            parts.append("I'm Aether — your 100% offline local AI companion built into your Ubuntu desktop. I run on local Ollama LLMs with a native GTK/WebKit2 shell and top-bar tray daemon. No cloud, zero data leaks.")
+        if any(kw in norm for kw in ("what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj", "what can you do", "what do you do")):
+            parts.append("I manage your tasks & exams with future dates, auto-sort them, roll over daily. I run a visual Workflow board (What to Do vs What I Did) that animates your planned vs actual activities. I remember your name, facts, exams, and daily logs locally. I run proactive check-ins with mini-popups, deadline nudges, and a 25-min focus timer. I understand English, Banglish, and Bengali — always reply in clear English.")
+        if any(kw in norm for kw in ("track my daily work", "track daily work", "track daily", "daily work", "daily workflow", "can you track", "track my", "track daily activity")):
+            parts.append("YES — I track your daily work, tasks, exams, and workflow automatically. My Workflow board shows What to Do (planned tasks + exams) vs What I Did (completed tasks + logged activities like study, coding, gaming, breaks). It rolls over daily, keeps history, and the AI compares planned vs actual for insights.")
+        if any(kw in norm for kw in ("usp", "usps", "special", "unique", "advantage", "benefit", "why aether", "features", "feature list", "what features", "capabilities", "ability", "what can you do", "what do you do", "tomar kaj ki")):
+            parts.append("My USPs: 100% offline privacy (zero cloud, all data on your machine), zero subscription fees (free forever), sub-second hybrid speed (Tier 1 <5ms, Tier 2 <0.6s, Tier 3 full tools), proactive accountability (deadline nudges, distraction-aware coaching, 25-min focus timer) instead of passive waiting.")
+        if any(kw in norm for kw in ("future", "roadmap", "upcoming", "updates", "next version", "ki ashbe", "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics", "sync", "binary", "native", "cross device", "calendar sync")):
+            parts.append("Roadmap: Voice wake-word & offline speech-to-text, smart Pomodoro analytics & weekly productivity reports, cross-device/calendar sync (CalDAV, Google Calendar, iCal), one-click compiled native binary distribution for Ubuntu.")
+        if not parts:
+            # General identity/feature question
+            parts.append("I'm Aether — your 100% offline local AI companion on Ubuntu. I track tasks/exams, run a Workflow board (What to Do vs What I Did), remember facts, run proactive check-ins with a focus timer, and never send your data to the cloud. Ask me about my features, USPs, or roadmap!")
+        return " ".join(parts)
+
     # 2. Identity & capability questions
-    if _fuzzy_match_group(norm, _TIER1_IDENTITY):
-        return _pick_variant([
-            f"I'm Aether, your offline AI companion, {name}! I track your tasks & upcoming exams, check in on your timer, and chat in English or Banglish.",
-            f"Hey {name}, I'm Aether — your local personal companion. I manage tasks (`/add`, `/done`), schedule events (`/event`), remember facts, and keep you on track!",
-        ])
 
     # 3. Greetings & well-being
     if _fuzzy_match_group(norm, _TIER1_GREETINGS):
@@ -883,9 +990,8 @@ def build_tier2_prompt(cfg: dict, user_text: str = "") -> str:
         context_lines.append(f"Memory facts: {len(facts)} — " + "; ".join(facts[-3:]))
     context_snapshot = " | ".join(context_lines) if context_lines else "(empty)"
     return (
-        f"You are Aether, {name}'s warm offline AI friend. {lang_rule}\n"
-        "Understand English, Banglish, or Bengali input accurately, and ALWAYS reply strictly in clear, natural English.\n"
-        f"Live context: {context_snapshot}\n"
+        f"You are Aether, the user's 100% offline local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
+        f"Live context: {' | '.join(context_lines) if context_lines else '(empty)'}\n"
         "Warm and natural, 1-2 short sentences."
     )
 
