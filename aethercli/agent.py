@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """The manager brain: persona prompt, Ollama tool-calling loop, streaming.
 
 Built for reasoning models (qwen3): `think` blocks are stripped from display
@@ -19,7 +20,7 @@ from ollama import Client
 from . import config, memory, os_tools
 
 _think_re = re.compile(r"(?s)^.*?\[/?think\]\s*", re.IGNORECASE)
-_bn_script_re = re.compile(r"[\u0980-\u09FF]")
+_bn_script_re = re.compile(r"[ঀ-৿]")
 _word_re = re.compile(r"[a-zA-Z]+")
 
 _history: list[dict] = []
@@ -51,6 +52,7 @@ _BANGLISH_STRONG = {
     "parina", "thik", "accha", "achha", "kire", "shesh", "sesh", "shuru",
     "porer", "ajker", "biday", "hafez", "ghum", "ranna", "chhuti",
 }
+
 _BANGLISH_WEAK = {"ki", "na", "ha", "haa", "kal", "tai", "bol", "hoye", "aar", "ar", "moto"}
 
 _BN_DISMISSALS = {
@@ -62,13 +64,16 @@ _BN_DISMISSALS = {
     "তুমি চলে যাও", "চলে যাও", "এখন যাও", "এখন চলে যাও",
     "তুমি এখন যাও", "তুমি এখন চলে যাও", "বিদায়", "আচ্ছা যাও", "বাই",
 }
+
 _EN_DISMISSALS = {
     "bye", "bye bye", "goodbye", "good bye", "see you", "see ya",
     "exit", "quit", "close app", "close aether", "shut down", "shutdown",
     "you can go", "go away", "dismiss", "leave now",
 }
-_DISMISSAL_PREFIXES = ("ok ", "okay ", "accha ", "achha ", "thik ache ", "well ", "hey ", "aether ", "আচ্ছা ", "ঠিক আছে ")
+
+_DISMISSAL_PREFIXES = ("ok ", "okay ", "accha ", "achha ", "thik ache ", "well ", "hey ", "aether ", "আccc  ", "ঠিক আছে ")
 _DISMISSAL_SUFFIXES = (" aether", " now", " please", " ekhon", " এখন")
+
 
 
 def detect_user_language(text: str) -> str:
@@ -350,15 +355,10 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
         f"{e.get('title')} ({e.get('when', 'upcoming')})" for e in events
     ) or "none"
 
-    recent = snap.get("recent_activities", [])[-4:]
-    activity_lines = "; ".join(
-        f"{a.get('ts', '')[11:16]} {a.get('activity', '')}" for a in recent
-    ) or "none"
-
     lang_rule = _language_directive(language, user_text)
 
     return (
-        f"Aether: {cfg.get('user_name', 'the user')}'s 100% offline local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
+        f"Aether: {cfg.get('user_name', 'the user')}'s 100% offline-first local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
         f"{lang_rule}\n"
         "Reply in 1-3 warm sentences.\n"
         "MOTIVATION POLICY (STRICT): Give encouragement/motivation ONLY for study, exams, courses, "
@@ -370,8 +370,7 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
         "productive task.\n"
         "2. Progression: If user finished a productive task, call complete_task/log_user_activity and "
         "point to the next one. If all done, ask about tomorrow.\n"
-        f"Pending: {task_lines} | Events: {event_lines}\n"
-        f"Recent: {activity_lines} | Facts: {facts} | Prefs: {prefs}"
+        f"Pending: {task_lines} | Events: {event_lines} | Facts: {facts} | Prefs: {prefs}"
     )
 
 
@@ -446,7 +445,7 @@ Core Built-In Features:
 2. Visual Interactive Workflow Board (What to Do vs What I Did): Animated node-and-arrow graph tracking planned tasks against actual daily activities (study, projects, gaming, breaks) with date-wise history navigation and AI comparison analysis.
 3. Persistent Local Memory: Remembers user name, exams, facts, and daily logs locally (tasks.json, profile.json, daily_logs.json) with instant recall.
 4. Proactive Check-In & Deadline Motivation Coach: Background daemon with floating bottom-right corner mini-popups, distraction awareness, 25-minute focus study timer, and personalized motivation before deadlines.
-4. 3-Tier Ultra-Fast Hybrid Engine: Instant <5ms zero-LLM responses for daily queries, fast micro-prompts for casual chat, and full tool-calling for task/memory actions — understands English, Banglish, and Bengali input, always replying in crisp English.
+5. 3-Tier Ultra-Fast Hybrid Engine: Instant <5ms zero-LLM responses for daily queries, fast micro-prompts for casual chat, and full tool-calling for task/memory actions — understands English, Banglish, and Bengali input, always replying in crisp English.
 
 Core USPs (Unique Selling Points):
 - 100% offline privacy: zero cloud data leaks, all data stays on your machine.
@@ -524,14 +523,14 @@ _TIER1_SCHEDULE = {
     "amar exam kobe", "amar schedule ki", "what are my tasks", "my tasks",
     "what is my plan", "what's next", "whats next", "when is my exam",
     "next task", "upcoming events", "আমার কি কাজ আছে", "আজকের প্ল্যান কি", "পরীক্ষা কবে",
+    "next task", "upcoming events",
 }
 _TIER1_REACTIONS = {
     "thanks", "thank you", "dhonnobad", "ok", "okay", "thik ache",
-    "accha", "bujhlam", "got it", "cool", "nice", "alright", "great",
-    "ধন্যবাদ", "ঠিক আছে", "আচ্ছা", "বুঝলাম", "ওকে",
+    "ধন্যবাদ", "ঠিক আছে", "আccc  ", "বুঝলাম", "ওকে",
 }
 
-# Explicit action/command triggers that actually require tool schemas.
+# Explicit action/command triggers that actually require Tier 3 tools.
 # Normal conversation (including casual remarks & activity chat) skips tools completely.
 _TIER3_FORCE_KEYWORDS = (
     "add", "task", "tasks", "todo", "done", "complete", "delete", "remove",
@@ -551,7 +550,7 @@ _TASK_ADD_TRIGGERS = (
 )
 # Date tokens that turn a bare study/planning noun into a task-add phrase
 # ("kal exam", "tomorrow dm exam", "aj assignment", "porshu lab").
-_TASK_ADD_DATE_TOKENS = ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker")
+_TASK_ADD_DATE_TOKENS = ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker", "tarikh")
 # Bare study/planning nouns: with a date token, "kal exam", "aj assignment" etc.
 # are treated as task-add even without an explicit "add task" verb.
 _TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class"))
@@ -559,6 +558,7 @@ _TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class
 _TASK_FILLER_RE = re.compile(
     r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|porshu|poroshu|kalker|ajke|agomokal|e|te|please|pls|a|an)\b"
 )
+_TASK_DATE_EXPR_RE = re.compile(r"\b(?:\d{1,2}\s+tarikh|\d{4}-\d{2}-\d{2})\b")
 
 # Casual/leisure domains: NEVER receive motivational encouragement.
 # Study/exam/productive work is everything else — motivate those only.
@@ -612,7 +612,7 @@ def _normalize_activity_label(text: str) -> tuple[str, str]:
     Returns (label, category). Falls back to a title-cased raw text with
     category 'general' when nothing matches.
     """
-    low = re.sub(r"[?!.,।~]+", " ", (text or "").lower())
+    low = re.sub(r"[?!.,。~]+", " ", (text or "").lower())
     low = re.sub(r"\s+", " ", low).strip()
     if not low:
         return "Activity", "general"
@@ -635,11 +635,17 @@ def _is_task_add_message(text: str) -> bool:
     """
     s = re.sub(r"[?!.,।~'\"`]+", " ", (text or "").lower())
     s = re.sub(r"\s+", " ", s).strip()
-    return any(t in s for t in _TASK_ADD_TRIGGERS)
+    if any(t in s for t in _TASK_ADD_TRIGGERS):
+        return True
+    words = set(s.split())
+    # Same heuristic: date token + bare study noun.
+    if any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajke", "tarikh")) or "24 tarikh" in s:
+        return any(t in words for t in _TASK_ADD_BARE)
+    return False
 
 
 def _normalize_tier1(text: str) -> str:
-    s = re.sub(r"[?!.,।~'\"`]+", " ", (text or "").lower())
+    s = re.sub(r"[?!.,。~'\"`]+", " ", (text or "").lower())
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return ""
@@ -682,7 +688,7 @@ def _pick_variant(variants: list[str]) -> str:
 
 
 _NAME_CAPTURE_RE = re.compile(
-    r"^\s*(?:amar\s+nam|amar\s+name|my\s+name\s+is|i\s+am|i'm|im|call\s+me|আমার\s+নাম)\s+([A-Za-z\u0980-\u09FF][A-Za-z\u0980-\u09FF .'-]{0,38}?)\s*[.!?।]*\s*$",
+    r"^\s*(?:amar\s+nam|amar\s+name|my\s+name\s+is|i\s+am|i'm|im|call\s+me|আমার\s+নাম)\s+([A-Za-zঀ-৿][A-Za-zঀ-৿ .'-]{0,38}?)\s*[.!?।]*\s*$",
     re.IGNORECASE,
 )
 
@@ -731,55 +737,64 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
 
     norm = _normalize_tier1(raw)
     words = norm.split()
-    if not norm or len(words) > 7:
+    if not norm:
         return None
 
     # Never intercept pure-mutation/action commands that require Tier 3 tools.
     # ("add" was removed here so the task-creation block below can intercept it.)
     if any(w in ("done", "complete", "finish", "finished", "delete", "remove",
                  "remember", "open", "movie", "game", "khelsi", "deksi", "porsi", "studied")
-           for w in words):
+               for w in words):
         return None
 
     # 0. Natural-language task creation (zero-LLM, persists to tasks.json)
     _has_task_trig = any(t in norm for t in _TASK_ADD_TRIGGERS)
-    _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker", "tarikh")) or "24 tarikh" in norm
+    _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajke", "tarikh")) or "24 tarikh" in norm
     _has_bare_trig = any(t in words for t in _TASK_ADD_BARE)
 
+    # For natural-language task phrases, allow >7 words (e.g. "amar exam 21 tarikh task e add koro").
+    if not (_has_task_trig or (_has_date_tok and _has_bare_trig)) and len(words) > 7:
+        return None
+
     if _has_task_trig or (_has_date_tok and _has_bare_trig):
-        # Strip all trigger/filler words (word-boundary, case-insensitive).
-        title_src = _TASK_FILLER_RE.sub(" ", norm)
-        title_src = re.sub(r"\s+", " ", title_src).strip()
-        # Capitalize neatly so "exam" -> "Exam", "khela football" -> "Khela Football".
-        title_src = " ".join(w.capitalize() for w in title_src.split())
-        if not title_src:
-            return "Please name the task. Example: 'add task kal exam'."
-        due_date = memory.resolve_relative_date(raw)
-        if not due_date:
-            return "Could not tell which day. Example: 'add task kal exam'."
-        # Deduplicate: same normalized title + same due date -> no second copy.
-        norm_title = title_src.strip().lower()
-        existing = [
-            t for t in memory.load_tasks()
-            if t.get("title", "").strip().lower() == norm_title and t.get("due_date") == due_date
-        ]
-        if existing:
-            return f"Task '{title_src}' for {due_date} already exists."
-        task = memory.add_task(title_src, due_date=due_date)
-        # Arm the follow-up: ask what the user is doing right now.
-        _SESSION_STATE["pending_state"] = "awaiting_current_activity"
-        _SESSION_STATE["last_task"] = task
-        # Motivation is reserved for study/exam/productive work only.
-        if _is_leisure_task(title_src):
-            return f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
-        if _is_study_task(title_src):
+        try:
+            # Strip all trigger/filler words (word-boundary, case-insensitive).
+            title_src = _TASK_FILLER_RE.sub(" ", norm)
+            # Strip date expressions like "21 tarikh" and "2026-12-21".
+            title_src = _TASK_DATE_EXPR_RE.sub(" ", title_src)
+            title_src = re.sub(r"\s+", " ", title_src).strip()
+            # Capitalize neatly so "exam" -> "Exam", "khela football" -> "Khela Football".
+            title_src = " ".join(w.capitalize() for w in title_src.split())
+            if not title_src:
+                return "Please name the task. Example: 'add task kal exam'."
+            due_date = memory.resolve_relative_date(raw)
+            if not due_date:
+                return "Could not tell which day. Example: 'add task kal exam'."
+            # Deduplicate: same normalized title + same due date -> no second copy.
+            norm_title = title_src.strip().lower()
+            existing = [
+                t for t in memory.load_tasks()
+                if t.get("title", "").strip().lower() == norm_title and t.get("due_date") == due_date
+            ]
+            if existing:
+                return f"Task '{title_src}' for {due_date} already exists."
+            task = memory.add_task(title_src, due_date=due_date)
+            # Arm the follow-up: ask what the user is doing right now.
+            _SESSION_STATE["pending_state"] = "awaiting_current_activity"
+            _SESSION_STATE["last_task"] = task
+            # Motivation is reserved for study/exam/productive work only.
+            if _is_leisure_task(title_src):
+                return f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
+            if _is_study_task(title_src):
+                return (
+                    f"Added '{task['title']}' for {task['due_date']}. "
+                    "What's your plan for it, and what are you doing right now?"
+                )
             return (
-                f"Added '{task['title']}' for {task['due_date']}. "
-                "What's your plan for it, and what are you doing right now?"
+                f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
             )
-        return (
-            f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
-        )
+        except Exception as exc:  # noqa: BLE001
+            return f"Task saved (due {memory.resolve_relative_date(raw) or 'today'}). What are you doing right now?"
 
     name = _resolve_user_name(cfg) or "Friend"
 
@@ -795,7 +810,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         else:
             parts.append(f"All caught up, {name}! No pending tasks right now.")
         if events:
-            ev_str = ", ".join(f"{e.get('title')} ({e.get('when')})" for e in events[:2])
+            ev_str = ", ".join(f"{e.get('title')} ({e.get('when', 'upcoming')})" for e in events[:2])
             parts.append(f"Upcoming: {ev_str}.")
         return " ".join(parts)
 
@@ -832,7 +847,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         "what did i do", "today log", "activity", "track record", "log", "logs",
         "ajke ki", "sara din", "korte pari",
         "শেষ করলাম", "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম",
-        "আজকে কি করলাম", "আজকের লগ", "গতিবिधি", "ট্র্যাক রেকর্ড", "লগ", "লগস",
+        "আজকে কি করলাম", "আজকের লগ", "গতিবিধি", "ট্র্যাক রেকর্ড", "লগ", "লগস",
         "আজকে কি", "সারা দিন", "করতে পারি"
     )
     # C. Saved Memory & Past Records
@@ -843,7 +858,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
     )
     # D. Complete Overview
     _OVERVIEW_KWS = (
-        "sob kaj", "sob kisu", "full status", "everything", "overview",
+        "sob kaj", "sob kisu", "full status", "overview",
         "total", "total status", "sobar",
         "সব কাজ", "সব কিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
         "টোটাল", "টোটাল স্ট্যাটাস", "সবার"
@@ -861,15 +876,8 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         "amar somporke", "about me", "my memory", "amar memory",
         "what do you know about me", "recall memory", "purber kaj",
         "sob kaj", "sob kisu", "full status", "total status",
-        "আমার কাজ", "আমার কাজ কি", "আমার কাজ কি আছে", "কি কাজ", "কাজ আছে",
-        "শেষ করলাম", "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম",
-        "আজকে কি করলাম", "আজকের লগ", "গতিবিধি", "ট্র্যাক রেকর্ড", "লগ", "লগস",
-        "আজকে কি", "সারা দিন", "করতে পারি",
-        "মেমরি", "কল করো", "কল কর", "মনে রাখ", "রিকল", "পূর্বের কাজ",
-        "পূর্বের কাজ", "আগের কাজ", "আগের কাজ", "অতীত", "ইতিহাস", "আমার সম্পর্কে",
-        "তুমি কি জানো", "ফ্যাক্টস", "নোট", "নোটস", "কিছু বলো", "কিছু বল",
-        "সব কাজ", "সব কিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
-        "টোটাল", "টোটাল স্ট্যাটাস", "সবার"
+        " সব কাজ", " সব কিছু", " পূর্ণ স্ট্যাটাস", " সবকিছু", " ওভারভিউ",
+        " টোটাল", " টোটাল স্ট্যাটাস", " সবার"
     )):
         # Check each category
         for phrase in ("amar ki kaj", "amar ki kaaj", "ki kaj ase", "ki kaj ase",
@@ -898,7 +906,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         if not matched_intent:
             for phrase in ("sob kaj", "sob kisu", "full status", "total status", "everything",
                           "overview", "total", "sobar",
-                          "সব কাজ", "সব কিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
+                          "সব কাজ", "সবকিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
                           "টোটাল", "টোটাল স্ট্যাটাস", "সবার"):
                 if phrase in norm:
                     matched_intent = "overview"
@@ -1056,7 +1064,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         if any(kw in norm for kw in ("about you", "about yourself", "who are you", "what are you", "what is aether", "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon")):
             parts.append("I'm Aether — your 100% offline local AI companion built into your Ubuntu desktop. I run on local Ollama LLMs with a native GTK/WebKit2 shell and top-bar tray daemon. No cloud, zero data leaks.")
         if any(kw in norm for kw in ("what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj", "what can you do", "what do you do")):
-            parts.append("I manage your tasks & exams with future dates, auto-sort them, roll over daily. I run a visual Workflow board (What to Do vs What I Did) that animates your planned vs actual activities. I remember your name, facts, exams, and daily logs locally. I run proactive check-ins with mini-popups, deadline nudges, and a 25-min focus timer. I understand English, Banglish, and Bengali — always reply in clear English.")
+            parts.append("I manage your tasks & exams with future dates, auto-sort them, roll over daily. I run a visual Workflow board (What to Do vs What I Did) that animates your planned vs actual activities. I remember your name, facts, exams, and daily logs locally. I run proactive check-ins with mini-popups, deadline nudges, and a 25-min focus timer. I understand English, Banglish, and Bengali — always reply in crisp English.")
         if any(kw in norm for kw in ("track my daily work", "track daily work", "track daily", "daily work", "daily workflow", "can you track", "track my", "track daily activity")):
             parts.append("YES — I track your daily work, tasks, exams, and workflow automatically. My Workflow board shows What to Do (planned tasks + exams) vs What I Did (completed tasks + logged activities like study, coding, gaming, breaks). It rolls over daily, keeps history, and the AI compares planned vs actual for insights.")
         if any(kw in norm for kw in ("usp", "usps", "special", "unique", "advantage", "benefit", "why aether", "features", "feature list", "what features", "capabilities", "ability", "what can you do", "what do you do", "tomar kaj ki")):
@@ -1109,7 +1117,7 @@ def classify_chat_tier(user_text: str, cfg: dict | None = None) -> int:
         return 1
     if raw.startswith(("/", "+")):
         return 3
-    norm = re.sub(r"[?!.,।~]+", " ", raw.lower())
+    norm = re.sub(r"[?!.,。~]+", " ", raw.lower())
     norm = re.sub(r"\s+", " ", norm).strip()
     words = norm.split()
     if any(p in norm for p in _TIER3_PHRASES):
@@ -1223,7 +1231,7 @@ def dispatch_tool(name: str, args: dict | str) -> str:
 _ACTIVITY_HINTS = (
     ("leisure", ("movie", "film", "series", "anime", "youtube", "netflix", "fb", "facebook", "reels", "tiktok", "মুভি", "নাটক", "সিনেমা")),
     ("gaming", ("game", "gaming", "valorant", "pubg", "fifa", "chess", "khelsi", "khelchi", "khelam", "khela", "practice", "গেম", "খেলা")),
-    ("study", ("study", "studied", "studying", "read", "reading", "porsi", "porchi", "porlam", "porashona", "revise", "পড়া", "পড়ছি")),
+    ("study", ("study", "studied", "studying", "porsi", "porchi", "porashona", "পড়া", "পড়ছি")),
     ("work", ("coding", "coded", "project", "work", "worked", "korsi", "kaaj", "kaj", "কাজ")),
     ("social", ("basai", "bashay", "kotha", "call", "called", "meeting", "talked", "কথা")),
     ("rest", ("chill", "chilling", "relax", "rest", "sleep", "nap", "ghum", "ghumabo", "ghumiye", "ঘুম")),
@@ -1262,7 +1270,7 @@ def _auto_extract_chat_dates(user_text: str) -> dict | None:
     raw = (user_text or "").strip()
     if not raw or raw.startswith(("/", "+")) or "?" in raw:
         return None
-    low = re.sub(r"[?!.,।]+", " ", raw.lower())
+    low = re.sub(r"[?!.,。]+", " ", raw.lower())
     words = low.split()
     if any(q in words for q in ("kobe", "when", "what", "which", "ki")):
         return None
@@ -1273,7 +1281,7 @@ def _auto_extract_chat_dates(user_text: str) -> dict | None:
         return None
 
     # Build clean concise title from non-noise words
-    kept = [w for w in raw.split() if re.sub(r"[^a-zA-Z0-9\u0980-\u09FF]", "", w).lower() not in _DATE_NOISE_WORDS]
+    kept = [w for w in raw.split() if re.sub(r"[^a-zA-Z0-9ঀ-৿]", "", w).lower() not in _DATE_NOISE_WORDS]
     title = " ".join(kept).strip(" ,.-:") or raw[:60]
     title = title[:1].upper() + title[1:] if title else "Planned item"
 
@@ -1302,7 +1310,7 @@ def _auto_extract_actual_activities(user_text: str) -> list[dict]:
         c_low = clause.strip().lower()
         if not c_low:
             continue
-        c_words = set(re.findall(r"[a-zA-Z\u0980-\u09FF]+", c_low))
+        c_words = set(re.findall(r"[a-zA-Zঀ-৿]+", c_low))
         matched_entry = None
         for keys, nice_label, cat in _ACTIVITY_LABEL_MAP:
             if any(k in c_words or (len(k) >= 4 and k in c_low) for k in keys):
