@@ -46,6 +46,7 @@ _MONTH_DAY_RE = re.compile(
     r"\b(" + "|".join(_MONTHS.keys()) + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
     re.IGNORECASE,
 )
+_TARIKH_RE = re.compile(r"\b(\d{1,2})\s+tarikh\b", re.IGNORECASE)
 
 
 def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
@@ -93,6 +94,26 @@ def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
             candidate = datetime(year, month, day)
             if candidate.date() < now.date():
                 candidate = datetime(year + 1, month, day)
+            return candidate.strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    # Banglish "24 tarikh" -> the 24th (this month if not yet passed, else next month).
+    tm = _TARIKH_RE.search(low)
+    if tm:
+        day = int(tm.group(1))
+        year = now.year
+        month = now.month
+        try:
+            candidate = datetime(year, month, day)
+            if candidate.date() < now.date():
+                # roll to next month
+                if month == 12:
+                    month = 1
+                    year += 1
+                else:
+                    month += 1
+                candidate = datetime(year, month, day)
             return candidate.strftime("%Y-%m-%d")
         except ValueError:
             pass

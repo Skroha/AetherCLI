@@ -549,12 +549,15 @@ _TASK_ADD_TRIGGERS = (
     "new task add koro", "task add koro", "add task", "add a task",
     "notun task", "amar task add koro", "add new task",
 )
+# Date tokens that turn a bare study/planning noun into a task-add phrase
+# ("kal exam", "tomorrow dm exam", "aj assignment", "porshu lab").
+_TASK_ADD_DATE_TOKENS = ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker")
 # Bare study/planning nouns: with a date token, "kal exam", "aj assignment" etc.
 # are treated as task-add even without an explicit "add task" verb.
 _TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class"))
 # Trigger/filler words stripped from a task title (word-boundary, case-insensitive).
 _TASK_FILLER_RE = re.compile(
-    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|porshu|poroshu|kalker|ajke|ajker|agomokal|e|te|please|pls|a|an)\b"
+    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|porshu|poroshu|kalker|ajke|agomokal|e|te|please|pls|a|an)\b"
 )
 
 # Casual/leisure domains: NEVER receive motivational encouragement.
@@ -588,15 +591,16 @@ def _is_study_task(title: str) -> bool:
 # Activity label normalization for "What are you doing right now?" replies.
 # Banglish/English input -> clean English label -> category for daily_logs.
 _ACTIVITY_LABEL_MAP = (
-    # Study / exam / productive work
-    (("study", "studying", "studied", "porsi", "porchi", "porlam", "padhchi", "padha",
+    # Study / exam / productive work - SPECIFIC FIRST
+    (("coding", "code", "code kortesi", "project", "coding project", "project x"), "Coding / Project", "study"),
+    (("study", "studying", "studied", "porsi", "porchi", "porlam", "pora", "padhchi", "padha",
       "porashona", "reading", "assignment", "exam", "exams", "quiz", "lab", "class",
-      "coding", "code", "project", "task", "homework"), "Studying", "study"),
+      "task", "homework", "porchi kortesi"), "Studying", "study"),
     # Leisure / casual — never motivate
-    (("game", "khelchi", "khelam", "khelsi", "khela", "playing", "game kheli", "game kheli", "gaming"), "Playing game", "leisure"),
+    (("game", "khelchi", "khelam", "khelsi", "khela", "playing", "game kheli", "gaming"), "Playing game", "leisure"),
     (("fb", "facebook", "fb dekhi", "facebook dekhi", "social"), "Watching Facebook", "leisure"),
-    (("youtube", "yt"), "Watching YouTube", "leisure"),
-    (("movie", "film", "cinema"), "Watching Movie", "leisure"),
+    (("youtube", "yt"), "Watching Video", "leisure"),
+    (("movie", "film", "cinema"), "Watching Video", "leisure"),
     (("sleeping", "ghumai", "ghum", "sleep", "nap"), "Sleeping", "leisure"),
     (("relax", "chill", "chilling"), "Relaxing", "leisure"),
 )
@@ -739,7 +743,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
 
     # 0. Natural-language task creation (zero-LLM, persists to tasks.json)
     _has_task_trig = any(t in norm for t in _TASK_ADD_TRIGGERS)
-    _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker"))
+    _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker", "tarikh")) or "24 tarikh" in norm
     _has_bare_trig = any(t in words for t in _TASK_ADD_BARE)
 
     if _has_task_trig or (_has_date_tok and _has_bare_trig):
@@ -767,14 +771,14 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         _SESSION_STATE["last_task"] = task
         # Motivation is reserved for study/exam/productive work only.
         if _is_leisure_task(title_src):
-            return f"Added task: '{task['title']}' for {task['due_date']}. What are you doing right now?"
+            return f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
         if _is_study_task(title_src):
             return (
-                f"Added task: '{task['title']}' for {task['due_date']}. "
+                f"Added '{task['title']}' for {task['due_date']}. "
                 "What's your plan for it, and what are you doing right now?"
             )
         return (
-            f"Added task: '{task['title']}' for {task['due_date']}. What are you doing right now?"
+            f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
         )
 
     name = _resolve_user_name(cfg) or "Friend"
@@ -1238,16 +1242,18 @@ _DATE_NOISE_WORDS = {
     "day", "after", "add", "task", "event", "schedule",
 }
 _ACTIVITY_LABEL_MAP = (
-    (("fb", "facebook"), "FB Watch", "leisure"),
-    (("youtube", "yt"), "YouTube", "leisure"),
-    (("movie", "film", "netflix", "সিনেমা", "মুভি"), "Movie", "leisure"),
-    (("game", "gaming", "valorant", "pubg", "fifa", "khelsi", "khelchi", "khelam", "গেম"), "Game", "gaming"),
-    (("khela", "practice"), "Khela Practice", "gaming"),
-    (("basai", "bashay", "kotha"), "Basai Kotha Bola", "social"),
-    (("study", "studied", "studying", "porsi", "porchi", "porashona", "পড়ছি"), "Study", "study"),
-    (("coding", "coded", "project"), "Coding", "work"),
-    (("ghum", "ghumabo", "ghumiye", "sleep", "nap", "ঘুম"), "Sleep", "rest"),
-    (("chill", "relax", "rest"), "Relax", "rest"),
+    # Study / exam / productive work - SPECIFIC FIRST
+    (("coding", "code", "code kortesi", "project", "coding project", "project x"), "Coding / Project", "study"),
+    (("study", "studying", "studied", "porsi", "porchi", "porlam", "pora", "padhchi", "padha",
+      "porashona", "reading", "assignment", "exam", "exams", "quiz", "lab", "class",
+      "task", "homework", "porchi kortesi"), "Studying", "study"),
+    # Leisure / casual — never motivate
+    (("game", "khelchi", "khelam", "khelsi", "khela", "playing", "game kheli", "gaming"), "Playing game", "leisure"),
+    (("fb", "facebook", "fb dekhi", "facebook dekhi", "social"), "Watching Facebook", "leisure"),
+    (("youtube", "yt"), "Watching Video", "leisure"),
+    (("movie", "film", "cinema"), "Watching Video", "leisure"),
+    (("sleeping", "ghumai", "ghum", "sleep", "nap"), "Sleeping", "leisure"),
+    (("relax", "chill", "chilling"), "Relaxing", "leisure"),
 )
 
 
