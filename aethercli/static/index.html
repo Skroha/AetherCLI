@@ -635,6 +635,66 @@
       justify-content: space-between;
       gap: 6px;
     }
+    /* Per-node delete affordance on the Workflow Board */
+    .wf-node { position: absolute; }
+    .wf-node-del {
+      position: absolute;
+      top: -8px;
+      right: -8px;
+      width: 20px;
+      height: 20px;
+      line-height: 16px;
+      text-align: center;
+      font-size: 15px;
+      font-weight: 700;
+      color: #cbd5e1;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 50%;
+      cursor: pointer;
+      opacity: 0;
+      transform: scale(0.7);
+      transition: opacity 0.15s ease, transform 0.15s ease, color 0.15s ease, background 0.15s ease;
+      z-index: 5;
+      box-shadow: 0 3px 10px rgba(2, 6, 23, 0.6);
+    }
+    .wf-node:hover .wf-node-del { opacity: 1; transform: scale(1); }
+    .wf-node-del:hover {
+      color: #fff;
+      background: var(--danger, #f87171);
+      border-color: var(--danger, #f87171);
+    }
+    /* Custom dark context menu (suppresses the WebKit Back/Forward/Reload menu) */
+    .wf-ctx-menu {
+      position: fixed;
+      z-index: 80;
+      min-width: 132px;
+      padding: 5px;
+      border-radius: 11px;
+      background: rgba(11, 17, 32, 0.98);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      box-shadow: 0 14px 34px rgba(2, 6, 23, 0.72), 0 0 20px rgba(56, 189, 248, 0.14);
+      backdrop-filter: blur(14px);
+      display: none;
+    }
+    .wf-ctx-menu.open { display: block; }
+    .wf-ctx-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 11px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #cbd5e1;
+      border-radius: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .wf-ctx-item .ctx-ico { font-size: 13px; width: 16px; text-align: center; }
+    .wf-ctx-item.del { color: #fca5a5; }
+    .wf-ctx-item.del .ctx-ico { color: var(--danger, #f87171); }
+    .wf-ctx-item.del:hover { background: rgba(248, 113, 113, 0.16); color: #fecaca; }
+    .wf-ctx-item:not(.del):hover { background: rgba(148, 163, 184, 0.14); color: #f1f5f9; }
     .wf-empty {
       position: absolute;
       left: 50%;
@@ -941,6 +1001,93 @@
       transition: width 0.25s ease;
     }
 
+    /* First-run "Local AI Setup Required" modal (Ollama + model provisioning) */
+    .setup-overlay {
+      position: fixed; inset: 0; z-index: 60;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      padding: 20px; animation: bubbleIn 0.24s ease;
+    }
+    .setup-overlay[hidden] { display: none; }
+    body.mini-mode .setup-overlay { display: none; }
+    /* Guarantee the `hidden` attribute wins over the class `display:flex` rules below. */
+    .setup-overlay [hidden] { display: none !important; }
+    .setup-card {
+      width: min(452px, 96vw);
+      padding: 26px 26px 22px;
+      border-radius: 22px;
+      background: linear-gradient(155deg, rgba(15, 23, 42, 0.97), rgba(11, 17, 32, 0.98));
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      box-shadow: 0 24px 64px rgba(2, 6, 23, 0.78), 0 0 30px rgba(56, 189, 248, 0.16);
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .setup-head { display: flex; align-items: center; gap: 14px; }
+    .setup-orb {
+      flex: 0 0 auto; width: 46px; height: 46px; border-radius: 14px;
+      display: grid; place-items: center;
+      background: radial-gradient(120% 120% at 35% 30%, #7dd3fc, #38bdf8 55%, #818cf8);
+      box-shadow: 0 0 20px rgba(56,189,248,.4);
+      font-size: 24px;
+    }
+    .setup-title { font-size: 17px; font-weight: 800; color: #f8fafc; line-height: 1.25; }
+    .setup-sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    .setup-body { font-size: 13px; color: #cbd5e1; line-height: 1.55; }
+    .setup-body b, .setup-body strong { color: #e2e8f0; }
+    .setup-body code {
+      background: rgba(56,189,248,.14); color: #bae6fd;
+      padding: 1px 6px; border-radius: 6px; font-size: 12px;
+      border: 1px solid rgba(56,189,248,.25);
+    }
+    .setup-copy {
+      background: rgba(15,23,42,.85); border: 1px solid rgba(56,189,248,.3);
+      border-radius: 10px; padding: 9px 12px;
+      display: flex; align-items: center; gap: 8px; font-size: 12px; color: #bae6fd;
+    }
+    .setup-copy .cp {
+      cursor: pointer; flex: 0 0 auto; background: rgba(56,189,248,.18); color: #e0f2fe;
+      border: 1px solid rgba(56,189,248,.4); border-radius: 7px;
+      padding: 3px 9px; font-size: 11px; font-weight: 600;
+    }
+    .setup-progress-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .setup-progress-label { font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; }
+    .setup-progress-track {
+      width: 100%; height: 8px; border-radius: 99px; overflow: hidden;
+      background: rgba(15,23,42,.95); border: 1px solid rgba(56,189,248,.2);
+    }
+    .setup-progress-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.3s ease;
+    }
+    .setup-actions { display: flex; flex-direction: column; gap: 9px; margin-top: 4px; }
+    .setup-actions .row { display: flex; gap: 9px; flex-wrap: wrap; }
+    .btn-allow {
+      flex: 1; min-width: 150px;
+      background: linear-gradient(120deg, #38bdf8, #818cf8);
+      color: #0b1120; font-weight: 700; font-size: 13.5px;
+      border: none; border-radius: 12px; padding: 11px 14px; cursor: pointer;
+      transition: transform .12s ease, box-shadow .2s ease;
+      box-shadow: 0 6px 18px rgba(56,189,248,.32);
+    }
+    .btn-allow:hover { transform: translateY(-1px); box-shadow: 0 9px 24px rgba(56,189,248,.42); }
+    .btn-allow:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+    .btn-skip {
+      background: transparent; color: #cbd5e1; font-weight: 600; font-size: 12.5px;
+      border: 1px solid #334155; border-radius: 12px; padding: 11px 14px; cursor: pointer;
+    }
+    .btn-skip:hover { background: rgba(148,163,184,.12); color: #f1f5f9; }
+    .setup-retry {
+      align-self: center; margin-top: 2px;
+      background: transparent; border: none; color: #7dd3fc;
+      font-size: 12.5px; font-weight: 600; cursor: pointer; text-decoration: underline;
+    }
+    .setup-success {
+      text-align: center; font-size: 13.5px; color: #86efac;
+      background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.35);
+      border-radius: 12px; padding: 14px;
+    }
+
     /* First-Launch / Rename Onboarding Modal */
     .onboard-overlay {
       position: fixed;
@@ -1010,6 +1157,51 @@
       </form>
     </div>
   </div>
+
+  <!-- First-run Local AI Setup modal (Ollama + small model) -->
+  <div class="setup-overlay" id="setup-modal" hidden>
+    <div class="setup-card">
+      <div class="setup-head">
+        <div class="setup-orb">🧩</div>
+        <div>
+          <div class="setup-title" id="setup-modal-title">Local AI Setup Required</div>
+          <div class="setup-sub" id="setup-modal-sub">Aether works 100% offline on your machine.</div>
+        </div>
+      </div>
+
+      <div class="setup-body" id="setup-body-text"></div>
+      <div class="setup-copy" id="setup-cmd-row" hidden>
+        <code id="setup-cmd-text" style="flex:1"></code>
+        <span class="cp" id="setup-cmd-copy">Copy</span>
+      </div>
+
+      <div class="setup-progress-wrap" id="setup-progress-wrap" hidden>
+        <div class="setup-progress-label">
+          <span id="setup-progress-label">Preparing…</span>
+          <span id="setup-progress-pct">0%</span>
+        </div>
+        <div class="setup-progress-track"><div class="setup-progress-fill" id="setup-progress-fill"></div></div>
+      </div>
+
+      <div class="setup-success" id="setup-success" hidden>Setup Complete! Aether is ready.</div>
+
+      <div class="setup-actions" id="setup-actions">
+        <div class="row" id="setup-actions-main">
+          <button class="btn-allow" id="setup-allow-btn" type="button">Allow &amp; Download (~1.9 GB)</button>
+          <button class="btn-skip" id="setup-skip-btn" type="button">Skip for Now (Offline Rules Only)</button>
+        </div>
+        <button class="setup-retry" id="setup-retry-btn" type="button" hidden>Retry setup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom dark context menu for Workflow Board nodes (right-click Delete) -->
+  <div class="wf-ctx-menu" id="wf-ctx-menu" role="menu">
+    <div class="wf-ctx-item del" id="wf-ctx-delete" role="menuitem" tabindex="0">
+      <span class="ctx-ico">🗑</span><span>Delete</span>
+    </div>
+  </div>
+
   <!-- Compact Floating Corner Mini-Popup (shown when body.mini-mode is active) -->
   <div class="mini-card" id="mini-card" title="Click to expand Aether">
     <div class="mini-top">
@@ -1352,6 +1544,7 @@
         appendBubble("assistant", state.pending_checkin);
       }
       updatePullPill(state.pull_status);
+      renderSetupModal(state.setup_state);
       syncFocusPill(Number(state.focus_remaining_sec || 0));
       syncMiniMode(Boolean(state.mini_mode), state.mini_reminder || state.pending_checkin);
       if (state.workflow) {
@@ -1444,6 +1637,99 @@
       } else if (!pill.classList.contains("ready")) {
         pill.hidden = true;
       }
+    }
+
+    // ----- First-run Local AI Setup modal (Ollama + small model) -----
+    function renderSetupModal(setup) {
+      const modal = document.getElementById("setup-modal");
+      if (!modal || !setup || !setup.stage) return;
+
+      const bodyText = document.getElementById("setup-body-text");
+      const cmdRow = document.getElementById("setup-cmd-row");
+      const cmdText = document.getElementById("setup-cmd-text");
+      const progWrap = document.getElementById("setup-progress-wrap");
+      const progFill = document.getElementById("setup-progress-fill");
+      const progLabel = document.getElementById("setup-progress-label");
+      const progPct = document.getElementById("setup-progress-pct");
+      const successBox = document.getElementById("setup-success");
+      const allowBtn = document.getElementById("setup-allow-btn");
+      const skipBtn = document.getElementById("setup-skip-btn");
+      const retryBtn = document.getElementById("setup-retry-btn");
+      const actionsMain = document.getElementById("setup-actions-main");
+      const modalTitle = document.getElementById("setup-modal-title");
+      const modalSub = document.getElementById("setup-modal-sub");
+
+      // Show the modal only for actionable stages; hide it when ready/detecting/dismissed.
+      const showFor = ["needs_install", "download_needed", "installing", "error"];
+      const activeDownloading = (setup.stage === "installing");
+
+      if (setup.stage === "ready") {
+        modal.hidden = true;
+        return;
+      }
+      if (setup.stage === "detecting" || setup.stage === "dismissed") {
+        modal.hidden = true;
+        return;
+      }
+
+      modal.hidden = false;
+      successBox.hidden = true;
+
+      if (setup.stage === "needs_install") {
+        modalTitle.textContent = "Local AI Setup Required";
+        modalSub.textContent = "Aether works 100% offline on your machine.";
+        bodyText.innerHTML =
+          `To unlock the smart, conversational features, Aether needs <b>Ollama</b> (a small local "engine") ` +
+          `and the lightweight model <code>${escapeHtml(setup.model || "qwen2.5:3b")}</code> ` +
+          `(<b>${escapeHtml(setup.size || "~1.9 GB")}</b>). It isn't installed yet. ` +
+          `First, run this command in a terminal (it will ask for your password), then click <b>Retry</b>.`;
+        cmdText.textContent = setup.command || "curl -fsSL https://ollama.com/install.sh | sh";
+        cmdRow.hidden = false;
+        actionsMain.style.display = "none";
+        retryBtn.hidden = false;
+        progWrap.hidden = true;
+      } else if (setup.stage === "download_needed") {
+        modalTitle.textContent = "Local AI Setup Required";
+        modalSub.textContent = "Aether works 100% offline on your machine.";
+        bodyText.innerHTML =
+          `Aether runs <b>100% offline</b> using a local model. The lightweight ` +
+          `<code>${escapeHtml(setup.model || "qwen2.5:3b")}</code> (<b>${escapeHtml(setup.size || "~1.9 GB")}</b>) ` +
+          `isn't downloaded yet. Allow Aether to download it now? You can also skip and keep using ` +
+          `the instant rules, tasks and workflow board without the LLM.`;
+        cmdRow.hidden = true;
+        actionsMain.style.display = "flex";
+        retryBtn.hidden = false;
+        allowBtn.textContent = `Allow & Download (~${setup.size || "1.9 GB"})`;
+      } else if (activeDownloading) {
+        modalTitle.textContent = "Setting Up Local AI…";
+        modalSub.textContent = "This runs in the background — you can keep using Aether.";
+        const pct = Number(setup.percent || 0);
+        bodyText.innerHTML =
+          `Downloading <code>${escapeHtml(setup.model || "qwen2.5:3b")}</code>… ` +
+          `<b>${pct}%</b>. This may take a few minutes depending on your connection.`;
+        cmdRow.hidden = true;
+        actionsMain.style.display = "none";
+        retryBtn.hidden = true;
+        allowBtn.disabled = true;
+        progWrap.hidden = false;
+        progLabel.textContent = "Downloading model…";
+        progPct.textContent = `${pct}%`;
+        progFill.style.width = `${pct}%`;
+        return; // stay open, live-updating
+      } else if (setup.stage === "error") {
+        modalTitle.textContent = "Setup Didn't Finish";
+        modalSub.textContent = "You can retry whenever you're ready.";
+        bodyText.innerHTML =
+          `Something stopped the setup — no internet, or Ollama isn't reachable. ` +
+          `<b>${escapeHtml(setup.detail || "Check your connection")}</b>`;
+        cmdRow.hidden = true;
+        actionsMain.style.display = "none";
+        retryBtn.hidden = false;
+        progWrap.hidden = true;
+      }
+
+      // Reset transient state for static stages
+      allowBtn.disabled = false;
     }
 
     async function postJson(url, body) {
@@ -1733,7 +2019,9 @@
             else { cls += " detour"; icon = "⚡"; }
           }
           el.className = cls;
+          const nodeId = item.id || `${lane}-${idx}`;
           el.innerHTML = `
+            <button class="wf-node-del" data-nid="${escapeHtml(nodeId)}" type="button" title="Delete" aria-label="Delete">×</button>
             <div class="wf-node-inner" style="animation-delay:${idx * 65}ms">
               <div class="wf-node-title"><span>${icon}</span><span>${escapeHtml(item.label)}</span></div>
               <div class="wf-node-meta"><span>${escapeHtml(item.time || "")}</span><span>${lane === "plan" ? (item.kind || "task") : (item.matched_plan ? "on-plan" : "detour")}</span></div>
@@ -1742,7 +2030,7 @@
           wfNodesEl.appendChild(el);
 
           const nodeObj = {
-            id: item.id || `${lane}-${idx}`,
+            id: nodeId,
             lane,
             el,
             homeX,
@@ -1760,15 +2048,35 @@
           };
 
           el.addEventListener("pointerdown", (ev) => {
+            // Don't start a drag when the user is activating the delete button.
+            if (ev.target.closest && ev.target.closest(".wf-node-del")) return;
             wfDragNode = nodeObj;
             const sr = wfStage.getBoundingClientRect();
             wfDragOffset.x = ev.clientX - sr.left - nodeObj.x;
             wfDragOffset.y = ev.clientY - sr.top - nodeObj.y;
             el.setPointerCapture(ev.pointerId);
           });
-          el.addEventListener("dblclick", () => {
+          el.addEventListener("dblclick", (ev) => {
+            if (ev.target.closest && ev.target.closest(".wf-node-del")) return;
             nodeObj.baseX = nodeObj.homeX;
             nodeObj.baseY = nodeObj.homeY;
+          });
+
+          // Direct per-node delete via the × button.
+          const delBtn = el.querySelector(".wf-node-del");
+          if (delBtn) {
+            delBtn.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeWfCtxMenu();
+              deleteWorkflowNode(nodeId, currentWorkflowData.date || selectedWfDate);
+            });
+          }
+
+          // Right-click: suppress the WebKit Back/Forward/Reload menu, show custom Delete.
+          el.addEventListener("contextmenu", (ev) => {
+            ev.preventDefault();
+            showWfCtxMenu(ev.clientX, ev.clientY, nodeId, currentWorkflowData.date || selectedWfDate);
           });
 
           wfNodes.push(nodeObj);
@@ -1805,6 +2113,68 @@
       connectChain(planNodes);
       connectChain(didNodes);
     }
+
+    // ----- Workflow Board: right-click custom menu + node deletion -----
+    const wfCtxMenu = document.getElementById("wf-ctx-menu");
+    const wfCtxDeleteItem = document.getElementById("wf-ctx-delete");
+    let wfCtxTarget = null; // { id, date } captured when the menu opens
+
+    function showWfCtxMenu(x, y, nodeId, dateStr) {
+      if (!wfCtxMenu) return;
+      wfCtxTarget = { id: nodeId, date: dateStr };
+      wfCtxMenu.classList.add("open");
+      // Clamp to the viewport so the menu never renders off-screen.
+      const mw = wfCtxMenu.offsetWidth || 132;
+      const mh = wfCtxMenu.offsetHeight || 40;
+      const px = Math.min(x, window.innerWidth - mw - 8);
+      const py = Math.min(y, window.innerHeight - mh - 8);
+      wfCtxMenu.style.left = `${px}px`;
+      wfCtxMenu.style.top = `${py}px`;
+    }
+
+    function closeWfCtxMenu() {
+      if (wfCtxMenu) wfCtxMenu.classList.remove("open");
+      wfCtxTarget = null;
+    }
+
+    async function deleteWorkflowNode(nodeId, dateStr) {
+      closeWfCtxMenu();
+      if (!nodeId) return;
+      // Optimistic: remove from the live board so the node disappears instantly.
+      wfNodes = wfNodes.filter(n => n.id !== nodeId);
+      wfEdges = wfEdges.filter(e => e.from.id !== nodeId && e.to.id !== nodeId);
+      const target = wfNodesEl.querySelector(`.wf-node-del[data-nid="${CSS.escape(nodeId)}"]`);
+      if (target) target.closest(".wf-node").remove();
+      try {
+        const res = await postJson("/api/workflow/node/delete", { id: nodeId, date: dateStr || selectedWfDate });
+        // Full re-render keeps the Workflow Board AND the sidebar (tasks/events/counts) in sync.
+        if (res.state) renderState(res.state);
+        else if (res.workflow) buildWorkflowNodes(res.workflow);
+      } catch (_) {
+        loadWorkflowForDate(selectedWfDate);
+      }
+    }
+
+    if (wfCtxDeleteItem) {
+      wfCtxDeleteItem.addEventListener("click", () => {
+        if (wfCtxTarget) deleteWorkflowNode(wfCtxTarget.id, wfCtxTarget.date);
+      });
+      wfCtxDeleteItem.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          if (wfCtxTarget) deleteWorkflowNode(wfCtxTarget.id, wfCtxTarget.date);
+        }
+      });
+    }
+    // Dismiss the menu on any outside click / Escape.
+    document.addEventListener("click", (ev) => {
+      if (wfCtxMenu && wfCtxMenu.classList.contains("open") && !wfCtxMenu.contains(ev.target)) closeWfCtxMenu();
+    });
+    document.addEventListener("contextmenu", (ev) => {
+      // Suppress the default browser menu anywhere inside the workflow board.
+      if (ev.target.closest && ev.target.closest("#workflow-view")) ev.preventDefault();
+    });
+    document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeWfCtxMenu(); });
 
     wfStage.addEventListener("pointermove", (ev) => {
       if (!wfDragNode) return;
@@ -2039,6 +2409,29 @@
       if (res.pull_status) updatePullPill(res.pull_status);
     });
 
+    // First-run Local AI Setup modal handlers
+    document.getElementById("setup-allow-btn").addEventListener("click", async () => {
+      const res = await postJson("/api/setup/allow", {});
+      if (res.setup_state) renderSetupModal(res.setup_state);
+    });
+    document.getElementById("setup-skip-btn").addEventListener("click", async () => {
+      const res = await postJson("/api/setup/skip", {});
+      if (res.setup_state) renderSetupModal(res.setup_state);
+    });
+    document.getElementById("setup-retry-btn").addEventListener("click", async () => {
+      const res = await postJson("/api/setup/retry", {});
+      if (res.setup_state) renderSetupModal(res.setup_state);
+    });
+    document.getElementById("setup-cmd-copy").addEventListener("click", async () => {
+      const btn = document.getElementById("setup-cmd-copy");
+      const txt = document.getElementById("setup-cmd-text").textContent;
+      try {
+        await navigator.clipboard.writeText(txt);
+        btn.textContent = "Copied!";
+        setTimeout(() => btn.textContent = "Copy", 1500);
+      } catch (_) { btn.textContent = "Copy failed"; }
+    });
+
     // Heartbeat delivers daemon check-ins, mini-mode state, 24h rollover, tray timer & pull progress
     let lastTimerMins = null;
     let lastKnownDate = new Date().toISOString().slice(0, 10);
@@ -2060,6 +2453,7 @@
           syncFocusPill(res.focus_remaining_sec);
         }
         if (res.pull_status) updatePullPill(res.pull_status);
+        if (res.setup_state) renderSetupModal(res.setup_state);
         if (typeof res.checkin_minutes === "number" && res.checkin_minutes !== lastTimerMins) {
           lastTimerMins = res.checkin_minutes;
           document.querySelectorAll("#timer-pills .pill-btn").forEach(btn => {

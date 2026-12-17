@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from . import agent, config, memory, os_tools
+from . import agent, config, memory, os_tools, ollama_setup
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML = STATIC_DIR / "index.html"
@@ -182,6 +182,9 @@ class AppRuntime:
             "needs_permission": False,
             "permission_dismissed": False,
         }
+        # First-run setup state that drives the "Local AI Setup Required" modal.
+        self._setup_state: dict[str, Any] = {"stage": "detecting"}
+        self._setup_thread_running = False
 
         self._on_show: Callable[[], None] | None = None
         self._on_show_mini: Callable[[], None] | None = None
@@ -215,8 +218,96 @@ class AppRuntime:
             # Ask user permission inside the UI before downloading qwen2.5:1.5b
             self._pull_status.update({"status": "missing", "percent": 0, "needs_permission": True})
 
+        # First-run detection: which stage the setup modal should open in.
+        detected = ollama_setup.detect(resolved_cfg.get("host", config.DEFAULT_HOST))
+        self._setup_state = self._stage_from_detection(detected)
+
         if initial_checkin:
             self.trigger_checkin_now()
+
+    def _stage_from_detection(self, det: dict) -> dict[str, Any]:
+        """Map an ollama_setup detection snapshot to a modal stage."""
+        if det.get("ready"):
+            return {"stage": "ready", "model": det.get("setup_model")}
+        if det.get("dismissed"):
+            return {"stage": "dismissed"}
+        if not det.get("ollama_installed"):
+            return {
+                "stage": "needs_install",
+                "command": det.get("install_command", ""),
+            }
+        # Ollama is present (or server reachable) but the model is missing.
+        return {
+            "stage": "download_needed",
+            "model": det.get("setup_model"),
+            "size": det.get("setup_model_size", ""),
+        }
+
+    def get_setup_state(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._setup_state)
+        # Surface live progress while a setup thread is active.
+        if self._setup_thread_running:
+            snap["active"] = True
+            snap["percent"] = self._pull_status.get("percent", 0)
+            snap["status"] = self._pull_status.get("status", "downloading")
+        return snap
+
+    def allow_setup(self) -> dict[str, Any]:
+        """User granted permission: run install->serve->pull in a background thread."""
+        host = config.get_agent_config().get("host", config.DEFAULT_HOST)
+        model = ollama_setup.SETUP_MODEL
+        if self._setup_thread_running:
+            return self.get_setup_state()
+        with self._lock:
+            self._setup_thread_running = True
+            self._pull_status.update({"active": True, "model": model, "status": "starting", "percent": 0,
+                                      "needs_permission": False})
+            self._setup_state.update({"stage": "installing", "model": model})
+
+        def _on_progress(pct: int, status: str) -> None:
+            with self._lock:
+                self._pull_status.update({"percent": pct, "status": status})
+                if status == "done":
+                    self._setup_state.update({"stage": "ready", "model": model})
+
+        threading.Thread(
+            target=self._run_setup_worker, args=(host, model, _on_progress), daemon=True
+        ).start()
+        return self.get_setup_state()
+
+    def _run_setup_worker(self, host: str, model: str, on_progress) -> None:
+        try:
+            result = ollama_setup.run_setup(host, model, on_progress)
+            with self._lock:
+                if result.get("ok"):
+                    refreshed = config.fetch_installed_models(host, timeout=2.0)
+                    self._installed_models = refreshed
+                    agent.set_fast_model(model)
+                    self._pull_status.update({"active": False, "status": "completed", "percent": 100,
+                                              "just_completed": True, "needs_permission": False})
+                    self._setup_state.update({"stage": "ready", "model": model})
+                else:
+                    self._pull_status.update({"active": False, "status": f"error: {result.get('detail', 'setup failed')}"})
+                    self._setup_state.update({"stage": "error", "detail": result.get("detail", "Setup failed.")})
+        finally:
+            with self._lock:
+                self._setup_thread_running = False
+
+    def skip_setup(self) -> dict[str, Any]:
+        """User chose 'Skip for Now': remember the dismissal; Tier 1 stays available."""
+        ollama_setup._set_dismissed(True)
+        with self._lock:
+            self._setup_state = {"stage": "dismissed"}
+        return self.get_setup_state()
+
+    def retry_setup(self) -> dict[str, Any]:
+        """Re-run detection (after the user installed Ollama or restored internet)."""
+        host = config.get_agent_config().get("host", config.DEFAULT_HOST)
+        detected = ollama_setup.detect(host)
+        with self._lock:
+            self._setup_state = self._stage_from_detection(detected)
+        return self.get_setup_state()
 
     def get_pull_status(self, consume_completed: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -421,6 +512,7 @@ class AppRuntime:
             "mini_reminder": self.latest_reminder,
             "focus_remaining_sec": self.focus_remaining_sec(),
             "pull_status": self.get_pull_status(),
+            "setup_state": self.get_setup_state(),
             "workflow": memory.get_workflow_data(),
         }
 
@@ -608,7 +700,10 @@ def _make_handler(runtime: AppRuntime):
                 self._send_json(runtime.build_state())
                 return
             if path == "/api/pull-status":
-                self._send_json(runtime.get_pull_status())
+                self._send_json({
+                    **runtime.get_pull_status(),
+                    "setup_state": runtime.get_setup_state(),
+                })
                 return
             if path == "/api/workflow":
                 date_q = ""
@@ -643,6 +738,7 @@ def _make_handler(runtime: AppRuntime):
                     "current_date": time.strftime("%Y-%m-%d"),
                     "checkin_minutes": mins,
                     "pull_status": pull_status,
+                    "setup_state": runtime.get_setup_state(),
                 })
                 return
 
@@ -697,6 +793,25 @@ def _make_handler(runtime: AppRuntime):
             if path == "/api/models/dismiss-prompt":
                 st = runtime.dismiss_pull_prompt()
                 self._send_json({"ok": True, "pull_status": st})
+                return
+
+            if path == "/api/setup/allow":
+                st = runtime.allow_setup()
+                self._send_json({"ok": True, "setup_state": st})
+                return
+
+            if path == "/api/setup/skip":
+                st = runtime.skip_setup()
+                self._send_json({"ok": True, "setup_state": st})
+                return
+
+            if path == "/api/setup/retry":
+                st = runtime.retry_setup()
+                self._send_json({"ok": True, "setup_state": st})
+                return
+
+            if path == "/api/setup":
+                self._send_json({"ok": True, "setup_state": runtime.get_setup_state()})
                 return
 
             if path == "/api/tasks":
@@ -788,6 +903,21 @@ def _make_handler(runtime: AppRuntime):
             if path == "/api/workflow/activity/delete":
                 ok = memory.delete_actual_activity((data.get("id") or "").strip())
                 self._send_json({"ok": ok, "workflow": memory.get_workflow_data()})
+                return
+
+            if path == "/api/workflow/node/delete":
+                nid = (data.get("id") or "").strip()
+                when = (data.get("date") or "").strip()
+                if nid.startswith("task-"):
+                    msg = memory.delete_task(nid[5:])
+                    ok = msg.startswith("Deleted")
+                elif nid.startswith("ev-"):
+                    msg = memory.delete_event(nid[3:])
+                    ok = msg.startswith("Deleted")
+                else:
+                    ok = memory.delete_actual_activity(nid, when or None)
+                    msg = "Deleted activity." if ok else "No activity matched."
+                self._send_json({"ok": ok, "message": msg, "state": runtime.build_state()})
                 return
 
             if path == "/api/workflow/compare":

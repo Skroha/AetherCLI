@@ -23,6 +23,7 @@ _bn_script_re = re.compile(r"[\u0980-\u09FF]")
 _word_re = re.compile(r"[a-zA-Z]+")
 
 _history: list[dict] = []
+_SESSION_STATE: dict[str, Any] = {"pending_state": None, "last_task": None}
 _client: Client | None = None
 _CURRENT: dict = {"host": config.DEFAULT_HOST, "language": config.DEFAULT_LANGUAGE, "fast_model": ""}
 _TIER1_TURN_COUNTER = 0
@@ -360,8 +361,15 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
         f"Aether: {cfg.get('user_name', 'the user')}'s 100% offline local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
         f"{lang_rule}\n"
         "Reply in 1-3 warm sentences.\n"
-        "1. Accountability: If user watched movie/played game/chilled, react warmly first, then gently remind them of upcoming exam/task and call log_user_activity.\n"
-        "2. Progression: If user finished a task/ready to work, call complete_task/log_user_activity and tell them the next task. If all done, ask about tomorrow.\n"
+        "MOTIVATION POLICY (STRICT): Give encouragement/motivation ONLY for study, exams, courses, "
+        "assignments, labs, coding, and productive work. For casual/leisure activities (gaming, "
+        "movies, going out, sleep, social media, chatting), react NEUTRALLY and briefly — NEVER "
+        "hype, praise, or motivate those. Log activities via log_user_activity.\n"
+        "1. Study/exam accountability: If user studied/prepared, affirm warmly and remind them of "
+        "the next exam/task. If user only did leisure, confirm neutrally, then gently note the next "
+        "productive task.\n"
+        "2. Progression: If user finished a productive task, call complete_task/log_user_activity and "
+        "point to the next one. If all done, ask about tomorrow.\n"
         f"Pending: {task_lines} | Events: {event_lines}\n"
         f"Recent: {activity_lines} | Facts: {facts} | Prefs: {prefs}"
     )
@@ -378,6 +386,8 @@ def get_history() -> list[dict]:
 
 def reset_history() -> None:
     _history.clear()
+    _SESSION_STATE["pending_state"] = None
+    _SESSION_STATE["last_task"] = None
 
 
 def set_host(host: str, language: str | None = None, fast_model: str | None = None) -> None:
@@ -534,6 +544,95 @@ _TIER3_PHRASES = (
     "find file", "open app", "remind me", "schedule event",
 )
 
+# Natural-language "add task" trigger phrases (matched against normalized text).
+_TASK_ADD_TRIGGERS = (
+    "new task add koro", "task add koro", "add task", "add a task",
+    "notun task", "amar task add koro", "add new task",
+)
+# Bare study/planning nouns: with a date token, "kal exam", "aj assignment" etc.
+# are treated as task-add even without an explicit "add task" verb.
+_TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class"))
+# Trigger/filler words stripped from a task title (word-boundary, case-insensitive).
+_TASK_FILLER_RE = re.compile(
+    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|porshu|poroshu|kalker|ajke|ajker|agomokal|e|te|please|pls|a|an)\b"
+)
+
+# Casual/leisure domains: NEVER receive motivational encouragement.
+# Study/exam/productive work is everything else — motivate those only.
+_LEISURE_KWS = frozenset((
+    "khela", "game", "bahire", "jabo", "ghurte", "movie", "chill", "relax",
+    "sleeping", "adda", "fb", "youtube", "social", "leisure",
+))
+
+_STUDY_KWS = frozenset((
+    "study", "studying", "studied", "study kortesi", "porsi", "porchi", "porlam",
+    "porashona", "padhchi", "padha", "reading", "assignment", "assignment",
+    "exam", "exams", "quiz", "lab", "class", "coding", "code",
+    "project", "task", "homework",
+))
+
+
+def _is_leisure_task(title: str) -> bool:
+    """True when a task title points at a casual/leisure activity (never motivate)."""
+    low = re.sub(r"[^a-z0-9ঀ-৿]+", " ", (title or "").lower())
+    toks = set(low.split())
+    return bool(toks & _LEISURE_KWS) or any(k in low for k in ("khela", "bahire", "ghurte", "adda"))
+
+
+def _is_study_task(title: str) -> bool:
+    """True when a task title points at study/exam/productive work."""
+    low = re.sub(r"[^a-z0-9ঀ-৹]+", " ", (title or "").lower())
+    return bool(toks & _STUDY_KWS) if (toks := set(low.split())) else False
+
+
+# Activity label normalization for "What are you doing right now?" replies.
+# Banglish/English input -> clean English label -> category for daily_logs.
+_ACTIVITY_LABEL_MAP = (
+    # Study / exam / productive work
+    (("study", "studying", "studied", "porsi", "porchi", "porlam", "padhchi", "padha",
+      "porashona", "reading", "assignment", "exam", "exams", "quiz", "lab", "class",
+      "coding", "code", "project", "task", "homework"), "Studying", "study"),
+    # Leisure / casual — never motivate
+    (("game", "khelchi", "khelam", "khelsi", "khela", "playing", "game kheli", "game kheli", "gaming"), "Playing game", "leisure"),
+    (("fb", "facebook", "fb dekhi", "facebook dekhi", "social"), "Watching Facebook", "leisure"),
+    (("youtube", "yt"), "Watching YouTube", "leisure"),
+    (("movie", "film", "cinema"), "Watching Movie", "leisure"),
+    (("sleeping", "ghumai", "ghum", "sleep", "nap"), "Sleeping", "leisure"),
+    (("relax", "chill", "chilling"), "Relaxing", "leisure"),
+)
+
+
+def _normalize_activity_label(text: str) -> tuple[str, str]:
+    """Normalize a 'what are you doing' reply into a clean label + category.
+
+    Returns (label, category). Falls back to a title-cased raw text with
+    category 'general' when nothing matches.
+    """
+    low = re.sub(r"[?!.,।~]+", " ", (text or "").lower())
+    low = re.sub(r"\s+", " ", low).strip()
+    if not low:
+        return "Activity", "general"
+    for kws, label, cat in _ACTIVITY_LABEL_MAP:
+        if low in kws or any(k in low for k in kws):
+            return label, cat
+    # Fallback: title-case the raw input, trimmed of action words.
+    cleaned = re.sub(r"\b(i am|i'm|i am|i|am|doing|do)\b", " ", low)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = low
+    return " ".join(w.capitalize() for w in cleaned.split()), "general"
+
+
+def _is_task_add_message(text: str) -> bool:
+    """True when the message is a natural-language 'add task' phrase.
+
+    Used to skip the pre-extractor in stream_chat so such a message is created
+    exactly once (by the Tier 1 block) and never duplicated by _auto_extract_chat_dates.
+    """
+    s = re.sub(r"[?!.,।~'\"`]+", " ", (text or "").lower())
+    s = re.sub(r"\s+", " ", s).strip()
+    return any(t in s for t in _TASK_ADD_TRIGGERS)
+
 
 def _normalize_tier1(text: str) -> str:
     s = re.sub(r"[?!.,।~'\"`]+", " ", (text or "").lower())
@@ -615,16 +714,68 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
     if name_ack is not None:
         return name_ack
 
+    # 2-step Planning -> Actual Activity Log FSM.
+    # If we're awaiting the user's current activity after they added a task,
+    # handle that reply before anything else.
+    if _SESSION_STATE.get("pending_state") == "awaiting_current_activity":
+        _SESSION_STATE["pending_state"] = None
+        label, cat = _normalize_activity_label(raw)
+        memory.record_actual_activity(label, category=cat)
+        if cat == "study":
+            return f"Logged '{label}' under What I Did. Keep up the focus!"
+        return f"Logged '{label}' under What I Did."
+
     norm = _normalize_tier1(raw)
     words = norm.split()
     if not norm or len(words) > 7:
         return None
 
-    # Never intercept action/mutation/activity commands in Tier 1
-    if any(w in ("add", "done", "complete", "finish", "finished", "delete", "remove",
+    # Never intercept pure-mutation/action commands that require Tier 3 tools.
+    # ("add" was removed here so the task-creation block below can intercept it.)
+    if any(w in ("done", "complete", "finish", "finished", "delete", "remove",
                  "remember", "open", "movie", "game", "khelsi", "deksi", "porsi", "studied")
            for w in words):
         return None
+
+    # 0. Natural-language task creation (zero-LLM, persists to tasks.json)
+    _has_task_trig = any(t in norm for t in _TASK_ADD_TRIGGERS)
+    _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajker"))
+    _has_bare_trig = any(t in words for t in _TASK_ADD_BARE)
+
+    if _has_task_trig or (_has_date_tok and _has_bare_trig):
+        # Strip all trigger/filler words (word-boundary, case-insensitive).
+        title_src = _TASK_FILLER_RE.sub(" ", norm)
+        title_src = re.sub(r"\s+", " ", title_src).strip()
+        # Capitalize neatly so "exam" -> "Exam", "khela football" -> "Khela Football".
+        title_src = " ".join(w.capitalize() for w in title_src.split())
+        if not title_src:
+            return "Please name the task. Example: 'add task kal exam'."
+        due_date = memory.resolve_relative_date(raw)
+        if not due_date:
+            return "Could not tell which day. Example: 'add task kal exam'."
+        # Deduplicate: same normalized title + same due date -> no second copy.
+        norm_title = title_src.strip().lower()
+        existing = [
+            t for t in memory.load_tasks()
+            if t.get("title", "").strip().lower() == norm_title and t.get("due_date") == due_date
+        ]
+        if existing:
+            return f"Task '{title_src}' for {due_date} already exists."
+        task = memory.add_task(title_src, due_date=due_date)
+        # Arm the follow-up: ask what the user is doing right now.
+        _SESSION_STATE["pending_state"] = "awaiting_current_activity"
+        _SESSION_STATE["last_task"] = task
+        # Motivation is reserved for study/exam/productive work only.
+        if _is_leisure_task(title_src):
+            return f"Added task: '{task['title']}' for {task['due_date']}. What are you doing right now?"
+        if _is_study_task(title_src):
+            return (
+                f"Added task: '{task['title']}' for {task['due_date']}. "
+                "What's your plan for it, and what are you doing right now?"
+            )
+        return (
+            f"Added task: '{task['title']}' for {task['due_date']}. What are you doing right now?"
+        )
 
     name = _resolve_user_name(cfg) or "Friend"
 
@@ -1235,8 +1386,14 @@ def stream_chat(user_text: str) -> Generator[str, None, None]:
     cfg = config.get_agent_config()
     _history.append({"role": "user", "content": user_text})
     memory.log_activity("chat", user_text[:120])
-    _auto_extract_chat_dates(user_text)
-    _auto_extract_actual_activities(user_text)
+
+    # Task-add phrases are created exactly once (by the Tier 1 block below), so
+    # skip the pre-extractor that would otherwise append a duplicate task.
+    if _is_task_add_message(user_text):
+        pass
+    else:
+        _auto_extract_chat_dates(user_text)
+        _auto_extract_actual_activities(user_text)
 
     # ---- Tier 1: Zero-LLM instant reply (<5ms) ----
     instant = try_tier1_instant_reply(user_text, cfg)
