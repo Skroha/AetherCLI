@@ -10,8 +10,8 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from . import config, memory, os_tools
 
@@ -20,7 +20,7 @@ _SYS_DIST = "/usr/lib/python3/dist-packages"
 if Path(_SYS_DIST, "gi").exists() and _SYS_DIST not in sys.path:
     sys.path.append(_SYS_DIST)
 
-import gi  # noqa: E402
+import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
@@ -34,7 +34,7 @@ for _wk_ver in ("4.1", "4.0"):
     except ValueError:
         continue
 
-from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 _HAS_GI_INDICATOR = False
 _AppIndicator = None

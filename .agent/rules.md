@@ -1,0 +1,4 @@
+- Read and understand the existing project structure (`main.py` and `aethercli/*.py`), but IGNORE `venv/`, `dist/`, `build/`, and `*.bak`.
+- STRICTLY DO NOT create any new files, folders, scripts, or markdown docs unless explicitly asked.
+- STRICTLY DO NOT rewrite the app from scratch or add unrequested features.
+- Only modify existing files to implement the exact feature or change requested by the user.

@@ -6,6 +6,7 @@ Windows (PowerShell toast / os.startfile / Startup folder batch).
 """
 from __future__ import annotations
 
+import glob
 import os
 import platform
 import shutil
@@ -106,24 +107,75 @@ def open_app(app_name: str) -> str:
         return f"Failed to open '{name}': {exc}"
 
 
+# B4: keyword-search bounds — max directory levels below a search dir and the
+# max number of matches considered before a dir is deemed searched.
+_SEARCH_MAX_DEPTH = 12
+_SEARCH_MAX_RESULTS = 50
+
+
+def _resolve_within_search_dirs(path: Path) -> Path | None:
+    """Return the fully resolved path only if it lives inside SEARCH_DIRS.
+
+    resolve() first, so `..` traversal and symlinks pointing outside the
+    allowed folders are rejected — not just their surface form.
+    """
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for base in SEARCH_DIRS:
+        try:
+            base_resolved = base.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved.is_relative_to(base_resolved):
+            return resolved
+    return None
+
+
 def find_and_open_file(path_or_keyword: str) -> str:
-    """Search common user folders and open the first match with OS defaults."""
+    """Search common user folders and open the first match with OS defaults.
+
+    Security (B4): a direct path is opened only when it resolve()s inside
+    SEARCH_DIRS (never ~/.ssh etc.); keyword search escapes glob
+    metacharacters, is depth- and result-limited, and skips symlinks.
+    """
     key = (path_or_keyword or "").strip()
     if not key:
         return "No path or keyword given."
+
     direct = Path(key).expanduser()
-    target: Path | None = direct if direct.exists() else None
+    target: Path | None = _resolve_within_search_dirs(direct) if direct.exists() else None
+
     if target is None:
+        # Escape glob metacharacters so keys like "*.py[a" stay literal and
+        # can neither crash the glob engine nor hang the scan.
+        literal = f"*{glob.escape(key)}*"
         for base in SEARCH_DIRS:
-            if not base.exists():
+            if not base.is_dir():
                 continue
-            matches = sorted(base.rglob(f"*{key}*"))
-            if matches:
-                target = matches[0]
+            found: list[Path] = []
+            for match in base.rglob(literal):
+                try:
+                    if len(match.relative_to(base).parts) - 1 > _SEARCH_MAX_DEPTH:
+                        continue
+                except ValueError:
+                    continue
+                if match.is_symlink():
+                    continue
+                found.append(match)
+                if len(found) >= _SEARCH_MAX_RESULTS:
+                    break
+            if found:
+                target = min(found)
                 break
+
     if target is None:
         searched = ", ".join(str(b) for b in SEARCH_DIRS if b.exists())
-        return (f"No file matched '{key}' in: {searched or '(no standard folders found)'}.")
+        path_like = any(sep in key for sep in {os.sep, "/"})
+        if path_like:
+            return f"Blocked: '{key}' is outside the allowed folders ({searched})."
+        return f"No file matched '{key}' in: {searched or '(no standard folders found)'}."
 
     if IS_WINDOWS:
         os.startfile(str(target))  # type: ignore[attr-defined]
@@ -153,18 +205,27 @@ def send_desktop_notification(title: str, body: str = "") -> str:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return f"Notification sent: {title}"
     if IS_WINDOWS:
-        safe_t = title.replace('"', "").replace("'", "")
-        safe_b = body.replace('"', "").replace("'", "")
+        # B5: pass LLM-generated text through environment variables so
+        # PowerShell never parses it — $(...), backticks and quote tricks
+        # cannot inject commands into the notification script.
+        env = {
+            **os.environ,
+            "AETHER_NOTIF_TITLE": (title or "AetherCLI")[:512],
+            "AETHER_NOTIF_BODY": body[:512],
+        }
         script = (
             "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');\n"
             "$n = New-Object System.Windows.Forms.NotifyIcon;\n"
-            f'$n.Text = "{safe_t}"; $n.Visible = $true;\n'
-            f'$n.BalloonTipTitle = "{safe_t}"; $n.BalloonTipText = "{safe_b}";\n'
+            "$n.Text = $env:AETHER_NOTIF_TITLE;\n"
+            "$n.Visible = $true;\n"
+            "$n.BalloonTipTitle = $env:AETHER_NOTIF_TITLE;\n"
+            "$n.BalloonTipText = $env:AETHER_NOTIF_BODY;\n"
             "$n.ShowBalloonTip(6000); Start-Sleep -Seconds 7; $n.Dispose();\n"
         )
         subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden",
                         "-Command", script], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=env)
         return f"Notification queued: {title}"
     if platform.system() == "Darwin" and shutil.which("osascript"):
         safe_t = title.replace('"', '\\"')
@@ -351,6 +412,15 @@ def _main_script_path() -> str:
     return str(Path.home() / "AetherCLI" / "main.py")
 
 
+def _windows_startup_dir() -> Path:
+    """Real per-user Windows Startup folder (shell:startup), via %APPDATA%."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    return (Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows"
+            / "Start Menu" / "Programs" / "Startup")
+
+
 def set_autostart(enabled: bool) -> str:
     """Enable/disable auto-popup on boot for this platform."""
     if IS_LINUX:
@@ -365,7 +435,7 @@ def set_autostart(enabled: bool) -> str:
                 "Type=Application\n"
                 "Name=Aether\n"
                 "Comment=Local AI Personal Companion & Task Manager\n"
-                f'Exec="{py}" "{main}"\n'
+                f'Exec="{py}" "{main}" --daemon\n'
                 f"Icon={icon}\n"
                 "Terminal=false\n"
                 "StartupNotify=false\n"
@@ -381,10 +451,7 @@ def set_autostart(enabled: bool) -> str:
         return "Autostart disabled."
 
     if IS_WINDOWS:
-        startup = Path(os.environ.get(
-            "STARTUP",
-            str(Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows"
-                / "Start Menu" / "Programs" / "Startup")))
+        startup = _windows_startup_dir()
         bat = startup / "aethercli.cmd"
         py = _python_launch_command()
         main = _main_script_path()
@@ -410,7 +477,7 @@ def autostart_status() -> dict:
         return {"platform": "linux", "enabled": _linux_desktop_path().exists(),
                 "path": str(_linux_desktop_path())}
     if IS_WINDOWS:
-        bat = Path(os.environ.get("STARTUP", str(Path.home()))) / "aethercli.cmd"
+        bat = _windows_startup_dir() / "aethercli.cmd"
         return {"platform": "windows", "enabled": bat.exists(), "path": str(bat)}
     return {"platform": platform.system().lower(), "enabled": False, "path": ""}
 

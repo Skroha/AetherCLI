@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=42", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aethercli"
+version = "0.1.0"
+description = "Offline first AI companion and productivity tool"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+
+authors = [{ name = "SK Tamgid Rohan", email = "" }]
+urls = { homepage = "https://github.com/Skroha/Aether-App" }
+
+keywords = ["ai", "productivity", "offline", "cli"]
+
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: Console",
+]
+
+dependencies = [
+    "ollama>=0.6",
+    "rich>=13.0",
+    "textual>=0.79",
+    "requests>=2.28",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.0.0",
+    "pytest>=7.0",
+    "black>=23.0",
+]
+
+[project.scripts]
+aether = "aethercli.main:main"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I001"]
+ignore = ["E501"]

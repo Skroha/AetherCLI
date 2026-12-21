@@ -8,25 +8,329 @@ loops locally — no cloud, ever.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import threading
-from datetime import datetime
+import time
+from collections.abc import Generator
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
-from typing import Generator
+from typing import Any
 
 from ollama import Client
 
 from . import config, memory, os_tools
 
-_think_re = re.compile(r"(?s)^.*?\[/?think\]\s*", re.IGNORECASE)
+# Complete think blocks in either angle-tag or [think]...[/think] form.
+_THINK_BLOCK_RE = re.compile(
+    r"(?is)\x3cthink\b[^>]*\x3e.*?\x3c/think\s*\x3e\s*|\[think\b[^\]]*\].*?\[/think\s*\]\s*"
+)
+# Truncated/unclosed opening think block -> drop reasoning to end of text.
+_THINK_UNCLOSED_RE = re.compile(r"(?is)\x3cthink\b[^>]*\x3e|\[think\b[^\]]*\]")
+# Stray unmatched closing tags.
+_THINK_STRAY_CLOSE_RE = re.compile(r"(?is)\x3c/think\s*\x3e|\[/think\s*\]")
+_THINK_OPEN_TAGS: tuple[str, ...] = ("\x3cthink\x3e", "[think]")
+_THINK_CLOSE_TAGS: tuple[str, ...] = ("\x3c/think\x3e", "[/think]")
 _bn_script_re = re.compile(r"[ঀ-৿]")
 _word_re = re.compile(r"[a-zA-Z]+")
 
-_history: list[dict] = []
-_SESSION_STATE: dict[str, Any] = {"pending_state": None, "last_task": None}
+_ACTIVITY_FSM_TTL_SEC = 480.0  # 8 minutes to answer "what are you doing right now?"
+
+
+class ChatSession:
+    """Thread-safe chat state for one conversation.
+
+    Replaces the old module-level ``_history`` / ``_SESSION_STATE`` /
+    ``_CURRENT`` / ``_client`` / ``_TIER1_TURN_COUNTER`` globals: every
+    mutable piece of conversation state lives on the instance and is guarded
+    by a per-session re-entrant lock, so two sessions never share history,
+    pending state, or settings.
+
+    ``persist_history=True`` saves/loads the user+assistant history in the
+    SQLite ``chat_history`` table (``~/.aether-cli/aether.db``, WAL mode).
+    """
+
+    def __init__(
+        self,
+        session_id: str = "default",
+        host: str | None = None,
+        language: str | None = None,
+        fast_model: str | None = None,
+        persist_history: bool = False,
+    ) -> None:
+        self.session_id = (session_id or "default").strip() or "default"
+        self._lock = threading.RLock()
+        self.history: list[dict] = []
+        # `pending_state_at` is a time.monotonic() timestamp so stale FSM states expire.
+        self.state: dict[str, Any] = {
+            "pending_state": None,
+            "pending_state_at": 0.0,
+            "last_task": None,
+        }
+        self.current: dict[str, str] = {
+            "host": host or config.DEFAULT_HOST,
+            "language": language or config.DEFAULT_LANGUAGE,
+            "fast_model": fast_model or "",
+        }
+        self._client: Client | None = None
+        self._tier1_counter = 0
+        self.persist_history = bool(persist_history)
+        if self.persist_history:
+            self.load_history()
+
+    # -- client & settings -------------------------------------------------
+    def client(self) -> Client:
+        with self._lock:
+            if self._client is None:
+                self._client = Client(host=self.current["host"], timeout=_CHAT_TIMEOUT_SEC)
+            return self._client
+
+    def host(self) -> str:
+        with self._lock:
+            return self.current["host"]
+
+    def fast_model(self) -> str:
+        with self._lock:
+            fm = (self.current.get("fast_model") or "").strip()
+        return fm or _model()
+
+    def set_host(self, host: str, language: str | None = None, fast_model: str | None = None) -> None:
+        with self._lock:
+            self.current["host"] = host
+            if language:
+                self.current["language"] = language
+            if fast_model is not None:
+                self.current["fast_model"] = fast_model
+            self._client = Client(host=host, timeout=_CHAT_TIMEOUT_SEC)
+
+    def set_fast_model(self, model_name: str) -> None:
+        with self._lock:
+            self.current["fast_model"] = (model_name or "").strip()
+
+    # -- tier-1 variant rotation ------------------------------------------
+    def pick_variant(self, variants: list[str]) -> str:
+        with self._lock:
+            idx = self._tier1_counter % len(variants)
+            self._tier1_counter += 1
+        return variants[idx]
+
+    # -- history -----------------------------------------------------------
+    def get_history(self) -> list[dict]:
+        """Return displayable user/assistant messages from this session."""
+        with self._lock:
+            return [
+                {"role": m["role"], "content": _strip_think(m.get("content", ""))}
+                for m in self.history
+                if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
+            ]
+
+    def record_assistant_message(self, text: str) -> None:
+        """Append an assistant message (e.g. proactive check-in) to this session."""
+        if not text:
+            return
+        with self._lock:
+            self.history.append({"role": "assistant", "content": text})
+            self._persist()
+
+    def reset_history(self) -> None:
+        with self._lock:
+            self.history.clear()
+            self.state["pending_state"] = None
+            self.state["pending_state_at"] = 0.0
+            self.state["last_task"] = None
+            self._persist(clear=True)
+
+    def clear_pending_activity(self) -> None:
+        with self._lock:
+            self.state["pending_state"] = None
+            self.state["pending_state_at"] = 0.0
+
+    # -- optional SQLite persistence --------------------------------------
+    def load_history(self) -> None:
+        """Load this session's persisted user/assistant history from SQLite."""
+        with self._lock:
+            self.history = [
+                {"role": m["role"], "content": m["content"]}
+                for m in memory.load_chat_history(self.session_id)
+            ]
+
+    def save_history(self) -> int:
+        """Persist this session's user/assistant history to SQLite."""
+        with self._lock:
+            return memory.save_chat_history(self.session_id, self.history)
+
+    def _persist(self, clear: bool = False) -> None:
+        if not self.persist_history:
+            return
+        if clear:
+            memory.clear_chat_history(self.session_id)
+            return
+        memory.save_chat_history(self.session_id, self.history)
+
+    # -- routing -----------------------------------------------------------
+    def try_tier1_instant_reply(self, user_text: str, cfg: dict | None = None) -> str | None:
+        return try_tier1_instant_reply(user_text, cfg, session=self)
+
+    def route_message(self, user_text: str, cfg: dict | None = None) -> tuple[int, str | None]:
+        return route_message(user_text, cfg, session=self)
+
+    def classify_chat_tier(self, user_text: str, cfg: dict | None = None) -> int:
+        return classify_chat_tier(user_text, cfg, session=self)
+
+    # -- streaming chat ----------------------------------------------------
+    def stream_chat(self, user_text: str) -> Generator[str, None, None]:
+        """3-Tier hybrid chat stream for this session (thread-safe)."""
+        user_text = (user_text or "").strip()
+        if not user_text:
+            return
+
+        with self._lock:
+            cfg = config.get_agent_config()
+            self.history.append({"role": "user", "content": user_text})
+            self._persist()
+            memory.log_activity("chat", user_text[:120])
+
+            # Task-add phrases are created exactly once (by the Tier 1 block
+            # below), so skip the pre-extractor that would duplicate the task.
+            if _is_task_add_message(user_text):
+                pass
+            else:
+                _auto_extract_chat_dates(user_text)
+                _auto_extract_actual_activities(user_text)
+
+            # ---- Route once: Tier 1 instant OR Tier 2/3 classification ----
+            tier, instant = route_message(user_text, cfg, session=self)
+            if instant is not None:
+                self.history.append({"role": "assistant", "content": instant})
+                self._persist()
+                yield instant
+                return
+
+            client = self.client()
+
+            # ---- Tier 2: fast normal chat (tools=None, last 4 messages) ----
+            if tier == 2:
+                fast_model = self.fast_model()
+                stream = _client_chat(
+                    client,
+                    model=fast_model,
+                    messages=[
+                        {"role": "system", "content": build_tier2_prompt(cfg, user_text=user_text)},
+                        *self.history[-4:],
+                    ],
+                    tools=None,
+                    stream=True,
+                    **_chat_kwargs(fast_model, tier=2),
+                )
+                visible_parts: list[str] = []
+                think_filter = _ThinkStreamFilter()
+                for chunk in stream:
+                    text = (chunk.get("message") or {}).get("content") or ""
+                    if text:
+                        cleaned = think_filter.feed(text)
+                        if cleaned:
+                            visible_parts.append(cleaned)
+                            yield cleaned
+                tail = think_filter.flush()
+                if tail:
+                    visible_parts.append(tail)
+                    yield tail
+                self.history.append({"role": "assistant", "content": "".join(visible_parts)})
+                self._persist()
+                _maybe_auto_log_activity(user_text, [])
+                return
+
+            # ---- Tier 3: Full agentic pipeline ----
+            while True:
+                stream = _client_chat(
+                    client,
+                    model=_model(),
+                    messages=[{"role": "system", "content": build_system_prompt(cfg, user_text=user_text)},
+                              *self.history[-30:]],
+                    tools=tool_schemas(),
+                    stream=True,
+                    **_chat_kwargs(_model(), tier=3),
+                )
+                content_parts: list[str] = []
+                visible_parts: list[str] = []
+                tool_calls: list[dict] = []
+                think_filter = _ThinkStreamFilter()
+                for chunk in stream:
+                    message = chunk.get("message") or {}
+                    text = message.get("content") or ""
+                    if text:
+                        content_parts.append(text)
+                        cleaned = think_filter.feed(text)
+                        if cleaned:
+                            visible_parts.append(cleaned)
+                            yield cleaned
+                    tool_calls.extend(message.get("tool_calls") or [])
+                tail = think_filter.flush()
+                if tail:
+                    visible_parts.append(tail)
+                    yield tail
+
+                if not tool_calls:
+                    full = "".join(content_parts)
+                    reply_clean = _strip_think(full)
+                    self.history.append({"role": "assistant", "content": "".join(visible_parts)})
+                    self._persist()
+                    _maybe_auto_log_activity(user_text, [])
+                    # Debounced, rate-limited background fact extraction on the fast model.
+                    _schedule_fact_extraction(user_text, reply_clean, session=self)
+                    return
+
+                # ---- execute tools locally, feed results back, get the wrap-up ----
+                self.history.append({"role": "assistant", "content": "".join(visible_parts),
+                                     "tool_calls": tool_calls})
+                called_names: list[str] = []
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    fn_name = fn.get("name", "")
+                    called_names.append(fn_name)
+                    result = dispatch_tool(fn_name, fn.get("arguments"))
+                    tool_msg: dict = {"role": "tool", "content": str(result)}
+                    if fn_name:
+                        tool_msg["tool_name"] = fn_name
+                    self.history.append(tool_msg)
+
+                _maybe_auto_log_activity(user_text, called_names)
+
+                try:
+                    res = _client_chat(
+                        client,
+                        model=_model(),
+                        messages=[{"role": "system", "content": build_system_prompt(cfg, user_text=user_text)},
+                                  *self.history[-30:]],
+                        **_chat_kwargs(_model()),
+                    )
+                    reply = _strip_think((res.get("message") or {}).get("content", ""))
+                    self.history.append({"role": "assistant", "content": reply})
+                    self._persist()
+                    if reply:
+                        yield "\n" + reply
+                    memory.log_activity("tool", json.dumps(
+                        [tc.get("function", {}).get("name") for tc in tool_calls],
+                        ensure_ascii=False))
+                except Exception as exc:  # noqa: BLE001
+                    yield f"\n(tools executed, but model follow-up failed: {exc})"
+                return
+
+    def run_chat_sync(self, user_text: str) -> list[str]:
+        """Blocking helper for this session's synchronous consumers."""
+        return ["".join(self.stream_chat(user_text))]
+
+
+_default_session = ChatSession()
+
+# Backwards-compatible module aliases used by tests and older callers.
+# They point at the default session's live state so the public `agent.*` API
+# keeps working without reintroducing private global mutation.
+_history = _default_session.history
+_SESSION_STATE = _default_session.state
+_CURRENT = _default_session.current
 _client: Client | None = None
-_CURRENT: dict = {"host": config.DEFAULT_HOST, "language": config.DEFAULT_LANGUAGE, "fast_model": ""}
 _TIER1_TURN_COUNTER = 0
 
 # Unambiguous Banglish tokens (Bengali written in Latin letters)
@@ -107,7 +411,8 @@ def detect_dismissal(text: str) -> tuple[bool, str]:
     changed = True
     while changed:
         changed = False
-        for item in list(candidates):
+        # Snapshot because the loop adds derived candidates to the set.
+        for item in list(candidates):  # noqa: PERF101
             for p in _DISMISSAL_PREFIXES:
                 if item.startswith(p):
                     trimmed = item[len(p):].strip()
@@ -165,15 +470,17 @@ def build_checkin_message(cfg: dict | None = None) -> str:
 
 
 def record_assistant_message(text: str) -> None:
-    """Append an assistant message (e.g. proactive check-in) to conversation history."""
-    if text:
-        _history.append({"role": "assistant", "content": text})
+    """Append an assistant message (e.g. proactive check-in) to the default session."""
+    _default_session.record_assistant_message(text)
 
 
 # ---------------------------------------------------------------------------
 # Proactive Deadline Accountability & Motivation Coach (72h horizon)
 # ---------------------------------------------------------------------------
 _ACCOUNTABILITY_COOLDOWN_SEC = 45 * 60
+# Neutral/leisure contexts get a longer cooldown so nudges do not spam.
+_PASSIVE_ACCOUNTABILITY_COOLDOWN_SEC = 3 * 60 * 60
+_PASSIVE_ACTIVITY_CATEGORIES = frozenset(("neutral", "leisure", "general", "casual"))
 
 
 def _parse_deadline_dt(date_str: str) -> datetime | None:
@@ -192,16 +499,20 @@ def _format_time_left(hours_left: float) -> str:
     if hours_left <= 0:
         return "overdue / due today"
     if hours_left < 24:
-        hrs = max(1, int(round(hours_left)))
+        hrs = max(1, round(hours_left))
         return f"in {hrs}h"
-    days = max(1, int(round(hours_left / 24.0)))
+    days = max(1, round(hours_left / 24.0))
     return f"in {days} day" if days == 1 else f"in {days} days"
 
 
-def get_urgent_deadlines(hours: int = 72, now: datetime | None = None) -> list[dict]:
-    """Return pending tasks and upcoming events due within `hours` (default 72h)."""
+def _collect_deadline_items(
+    hours: int = 72,
+    now: datetime | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Return (upcoming, overdue) deadline items, keeping the two groups separate."""
     ref = now or datetime.now()
-    urgent: list[dict] = []
+    upcoming: list[dict] = []
+    overdue: list[dict] = []
 
     for ev in memory.upcoming_events(limit=20):
         iso = ev.get("date") or memory.resolve_relative_date(ev.get("when", ""), base_dt=ref)
@@ -209,14 +520,18 @@ def get_urgent_deadlines(hours: int = 72, now: datetime | None = None) -> list[d
         if due_dt is None:
             continue
         hours_left = (due_dt - ref).total_seconds() / 3600.0
-        if -24.0 <= hours_left <= hours:
-            urgent.append({
-                "kind": "exam/event",
-                "title": ev.get("title", "Upcoming event"),
-                "date": iso,
-                "when": ev.get("when", iso),
-                "hours_left": hours_left,
-            })
+        item = {
+            "kind": "exam/event",
+            "title": ev.get("title", "Upcoming event"),
+            "date": iso,
+            "when": ev.get("when", iso),
+            "hours_left": hours_left,
+            "is_overdue": hours_left < 0,
+        }
+        if 0 <= hours_left <= hours:
+            upcoming.append(item)
+        elif -24.0 <= hours_left < 0:
+            overdue.append(item)
 
     for task in memory.pending_tasks():
         iso = task.get("due_date") or ""
@@ -224,17 +539,41 @@ def get_urgent_deadlines(hours: int = 72, now: datetime | None = None) -> list[d
         if due_dt is None:
             continue
         hours_left = (due_dt - ref).total_seconds() / 3600.0
-        if hours_left <= hours:
-            urgent.append({
-                "kind": "task",
-                "title": task.get("title", "Pending task"),
-                "date": iso,
-                "when": iso,
-                "hours_left": hours_left,
-            })
+        item = {
+            "kind": "task",
+            "title": task.get("title", "Pending task"),
+            "date": iso,
+            "when": iso,
+            "hours_left": hours_left,
+            "is_overdue": hours_left < 0,
+        }
+        if hours_left < 0:
+            overdue.append(item)
+        elif hours_left <= hours:
+            upcoming.append(item)
 
-    urgent.sort(key=lambda item: item["hours_left"])
-    return urgent
+    # Soonest upcoming first.  Tasks win ties over events for the same deadline.
+    upcoming.sort(key=lambda item: (item["hours_left"], item["kind"] != "task"))
+    # Closest overdue first, never before upcoming work.
+    overdue.sort(key=lambda item: item["hours_left"], reverse=True)
+    return upcoming, overdue
+
+
+def get_urgent_deadlines(hours: int = 72, now: datetime | None = None) -> list[dict]:
+    """Return only upcoming pending tasks/events due within `hours`, soonest first.
+
+    Overdue pending tasks are kept in a separate bucket via
+    :func:`get_overdue_deadlines` so ``urgent[0]`` is always the nearest
+    upcoming deadline instead of the oldest overdue task.
+    """
+    upcoming, _ = _collect_deadline_items(hours=hours, now=now)
+    return upcoming
+
+
+def get_overdue_deadlines(now: datetime | None = None) -> list[dict]:
+    """Return overdue pending tasks/events separately, most recent first."""
+    _, overdue = _collect_deadline_items(now=now)
+    return overdue
 
 
 def should_trigger_accountability(
@@ -257,7 +596,14 @@ def should_trigger_accountability(
 
     activity = os_tools.get_active_activity_context()
     is_late_night = ref.hour >= 21 or ref.hour < 6
-    cat = activity.get("category", "neutral")
+    cat = str(activity.get("category") or "neutral").strip().lower()
+
+    # Rate-limit neutral/leisure nudges much more aggressively than distraction.
+    if cat in _PASSIVE_ACTIVITY_CATEGORIES and last_nudge_ts:
+        passive_cooldown = max(cooldown_seconds, _PASSIVE_ACCOUNTABILITY_COOLDOWN_SEC)
+        if (ts - last_nudge_ts) < passive_cooldown:
+            return False, None, activity
+
     # Trigger if distracted, late at night, or idle/neutral (not actively studying)
     if cat == "distraction" or is_late_night or cat != "study":
         return True, urgent[0], activity
@@ -293,10 +639,11 @@ def generate_motivation_nudge(
     )
 
     try:
-        model_name = _fast_model()
+        model_name = _default_session.fast_model()
         kw = _chat_kwargs(model_name, tier=2)
         kw["options"] = {"num_ctx": 1024, "num_predict": 200, "temperature": 0.5, "repeat_penalty": 1.18}
-        res = _get_client().chat(
+        res = _client_chat(
+            _default_session.client(),
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             **kw,
@@ -305,7 +652,7 @@ def generate_motivation_nudge(
         if reply:
             sentences = re.split(r"(?<=[.!?])\s+", reply.strip())
             return " ".join(sentences[:3]).strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
     if act_cat == "distraction":
@@ -334,7 +681,6 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
     """Warm, supportive companion prompt built from cached RAM snapshot (<2ms)."""
     snap = memory.get_context_snapshot()
     language = cfg.get("language", config.DEFAULT_LANGUAGE)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
     today = datetime.now().strftime("%Y-%m-%d")
 
     facts = "; ".join(snap.get("facts", [])[-4:]) or "none"
@@ -355,6 +701,11 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
         f"{e.get('title')} ({e.get('when', 'upcoming')})" for e in events
     ) or "none"
 
+    plan_entry = snap.get("daily_plan") or {}
+    plan_line = ""
+    if plan_entry.get("plan"):
+        plan_line = f" | Today's plan: {plan_entry['plan'].replace(chr(10), ' / ')[:220]}"
+
     lang_rule = _language_directive(language, user_text)
 
     return (
@@ -370,45 +721,56 @@ def build_system_prompt(cfg: dict, user_text: str = "") -> str:
         "productive task.\n"
         "2. Progression: If user finished a productive task, call complete_task/log_user_activity and "
         "point to the next one. If all done, ask about tomorrow.\n"
-        f"Pending: {task_lines} | Events: {event_lines} | Facts: {facts} | Prefs: {prefs}"
+        f"Pending: {task_lines} | Events: {event_lines}{plan_line} | Facts: {facts} | Prefs: {prefs}"
     )
 
 
 def get_history() -> list[dict]:
-    """Return displayable user/assistant messages from current session history."""
-    return [
-        {"role": m["role"], "content": _strip_think(m.get("content", ""))}
-        for m in _history
-        if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
-    ]
+    """Return displayable user/assistant messages from the default session."""
+    return _default_session.get_history()
 
 
 def reset_history() -> None:
-    _history.clear()
-    _SESSION_STATE["pending_state"] = None
-    _SESSION_STATE["last_task"] = None
+    _default_session.reset_history()
 
 
 def set_host(host: str, language: str | None = None, fast_model: str | None = None) -> None:
     global _client
-    _CURRENT["host"] = host
-    if language:
-        _CURRENT["language"] = language
-    if fast_model is not None:
-        _CURRENT["fast_model"] = fast_model
-    _client = Client(host=host)
+    _default_session.set_host(host, language=language, fast_model=fast_model)
+    _client = _default_session._client
 
 
 def set_fast_model(model_name: str) -> None:
     """Set the dedicated fast model (e.g. qwen2.5:1.5b) for Tier 2 casual chat."""
-    _CURRENT["fast_model"] = (model_name or "").strip()
+    _default_session.set_fast_model(model_name)
 
 
 def _get_client() -> Client:
     global _client
     if _client is None:
-        _client = Client(host=_CURRENT["host"])
+        _client = Client(host=_CURRENT["host"], timeout=_CHAT_TIMEOUT_SEC)
     return _client
+
+
+def _client_chat(client: Any, **kwargs: Any) -> Any:
+    """Run client.chat with a bounded timeout for both real Ollama and test doubles.
+
+    The real ollama.Client takes ``timeout`` on its httpx transport at client
+    construction (already set in ``_get_client``/``set_host``), not on chat().
+    Fake clients accepting ``**kwargs`` still receive the explicit timeout so
+    tests and wrappers can verify every call is bounded.
+    """
+    timeout = kwargs.pop("timeout", _CHAT_TIMEOUT_SEC)
+    try:
+        params = inspect.signature(client.chat).parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        kwargs["timeout"] = timeout
+    return client.chat(**kwargs)
 
 
 def _model() -> str:
@@ -416,10 +778,7 @@ def _model() -> str:
 
 
 def _fast_model() -> str:
-    fm = (_CURRENT.get("fast_model") or "").strip()
-    if fm:
-        return fm
-    return _model()
+    return _default_session.fast_model()
 
 
 # Model families that expose a hidden reasoning ("think") block. Only these
@@ -432,33 +791,15 @@ _KEEP_ALIVE = "1h"
 _NUM_CTX = 1536
 _TIER2_NUM_CTX = 1024
 _TIER2_NUM_PREDICT = 180
-
-# ---------------------------------------------------------------------------
-# Aether Self-Knowledge (Identity Card) — for instant self/feature queries
-# ---------------------------------------------------------------------------
-AETHER_IDENTITY_CARD = """
-=== AETHER IDENTITY CARD ===
-Identity: Aether — a native, 100% offline-first local AI companion and daily productivity system built for Ubuntu Linux (powered by local Ollama LLMs, GTK/WebKit2 native shell, and top-bar tray daemon).
-
-Core Built-In Features:
-1. Smart Task & Exam Manager: Add tasks with future dates via calendar picker or natural Banglish/English chat ("kal exam", "24 tarikh assignment"), automatically sorted chronologically with 24-hour daily rollover.
-2. Visual Interactive Workflow Board (What to Do vs What I Did): Animated node-and-arrow graph tracking planned tasks against actual daily activities (study, projects, gaming, breaks) with date-wise history navigation and AI comparison analysis.
-3. Persistent Local Memory: Remembers user name, exams, facts, and daily logs locally (tasks.json, profile.json, daily_logs.json) with instant recall.
-4. Proactive Check-In & Deadline Motivation Coach: Background daemon with floating bottom-right corner mini-popups, distraction awareness, 25-minute focus study timer, and personalized motivation before deadlines.
-5. 3-Tier Ultra-Fast Hybrid Engine: Instant <5ms zero-LLM responses for daily queries, fast micro-prompts for casual chat, and full tool-calling for task/memory actions — understands English, Banglish, and Bengali input, always replying in crisp English.
-
-Core USPs (Unique Selling Points):
-- 100% offline privacy: zero cloud data leaks, all data stays on your machine.
-- Zero subscription fees: completely free, runs locally forever.
-- Sub-second hybrid speed on laptops: Tier 1 instant <5ms, Tier 2 <0.6s, Tier 3 full tools.
-- Proactive accountability instead of passive waiting: deadline-aware nudges, distraction-aware coaching, 25-min focus timer.
-
-Future Roadmap (Upcoming Upgrades):
-- Voice wake-word & offline speech-to-text.
-- Smart Pomodoro analytics & weekly productivity reports.
-- Cross-device/calendar sync (CalDAV, Google Calendar, iCal).
-- One-click compiled native binary distribution for Ubuntu.
-"""
+# Hard request timeout so a hung Ollama call can never block a worker forever.
+_CHAT_TIMEOUT_SEC = 45.0
+# Background fact extraction: coalesce bursts and cap the extraction rate.
+_FACT_EXTRACT_DEBOUNCE_SEC = 2.5
+_FACT_EXTRACT_MIN_INTERVAL_SEC = 20.0
+_FACT_EXTRACT_LOCK = threading.Lock()
+_FACT_EXTRACT_TIMER: threading.Timer | None = None
+_FACT_EXTRACT_LAST_RUN = 0.0
+_FACT_EXTRACT_GENERATION = 0
 
 # ---------------------------------------------------------------------------
 # Aether Self-Knowledge (Identity Card) — for instant self/feature queries
@@ -523,7 +864,6 @@ _TIER1_SCHEDULE = {
     "amar exam kobe", "amar schedule ki", "what are my tasks", "my tasks",
     "what is my plan", "what's next", "whats next", "when is my exam",
     "next task", "upcoming events", "আমার কি কাজ আছে", "আজকের প্ল্যান কি", "পরীক্ষা কবে",
-    "next task", "upcoming events",
 }
 _TIER1_REACTIONS = {
     "thanks", "thank you", "dhonnobad", "ok", "okay", "thik ache",
@@ -536,7 +876,8 @@ _TIER3_FORCE_KEYWORDS = (
     "add", "task", "tasks", "todo", "done", "complete", "delete", "remove",
     "event", "events", "remind", "reminder", "remember", "open", "launch",
     "file", "folder", "app", "notify", "notification", "exam", "exams",
-    "schedule", "create",
+    "schedule", "create", "sesh", "shesh", "finished", "korechi", "korsi",
+    "finish",
 )
 _TIER3_PHRASES = (
     "add task", "new task", "mark done", "list tasks", "show tasks",
@@ -556,7 +897,7 @@ _TASK_ADD_DATE_TOKENS = ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "ka
 _TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class"))
 # Trigger/filler words stripped from a task title (word-boundary, case-insensitive).
 _TASK_FILLER_RE = re.compile(
-    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|porshu|poroshu|kalker|ajke|agomokal|e|te|please|pls|a|an)\b"
+    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|ajke|ajker|porshu|poroshu|kalker|agomokal|e|te|please|pls|a|an|ache|ase|hobe|hbe|dite|korbo|korte|hoy|hoye|hoyeche|lagbe|dibo|dile)\b"
 )
 _TASK_DATE_EXPR_RE = re.compile(r"\b(?:\d{1,2}\s+tarikh|\d{4}-\d{2}-\d{2})\b")
 
@@ -635,7 +976,7 @@ def _is_task_add_message(text: str) -> bool:
     """
     s = re.sub(r"[?!.,।~'\"`]+", " ", (text or "").lower())
     s = re.sub(r"\s+", " ", s).strip()
-    if any(t in s for t in _TASK_ADD_TRIGGERS):
+    if any(_has_phrase(s, t) for t in _TASK_ADD_TRIGGERS):
         return True
     words = set(s.split())
     # Same heuristic: date token + bare study noun.
@@ -667,10 +1008,39 @@ def _normalize_tier1(text: str) -> str:
     return re.sub(r"\s+", " ", joined)
 
 
+_PHRASE_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _normalize_phrase(phrase: str) -> str:
+    s = re.sub(r"[?!.,。~'\"`]+", " ", (phrase or "").lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _phrase_re(phrase: str) -> re.Pattern[str]:
+    """Compile a word-boundary regex for a phrase (no substring false hits)."""
+    key = _normalize_phrase(phrase)
+    pat = _PHRASE_RE_CACHE.get(key)
+    if pat is None:
+        parts = [re.escape(p) for p in key.split()]
+        pat = re.compile(r"(?<!\w)" + r"\s+".join(parts) + r"(?!\w)")
+        _PHRASE_RE_CACHE[key] = pat
+    return pat
+
+
+def _has_phrase(norm: str, phrase: str) -> bool:
+    if not norm or not _normalize_phrase(phrase):
+        return False
+    return bool(_phrase_re(phrase).search(norm))
+
+
+def _has_any_phrase(norm: str, phrases: tuple[str, ...] | list[str] | set[str]) -> bool:
+    return any(_has_phrase(norm, p) for p in phrases)
+
+
 def _fuzzy_match_group(norm: str, phrases: set[str], threshold: float = 0.84) -> bool:
     if not norm:
         return False
-    if norm in phrases:
+    if norm in phrases or _has_any_phrase(norm, phrases):
         return True
     if len(norm) < 3:
         return False
@@ -681,16 +1051,238 @@ def _fuzzy_match_group(norm: str, phrases: set[str], threshold: float = 0.84) ->
 
 
 def _pick_variant(variants: list[str]) -> str:
-    global _TIER1_TURN_COUNTER
-    idx = _TIER1_TURN_COUNTER % len(variants)
-    _TIER1_TURN_COUNTER += 1
-    return variants[idx]
+    return _default_session.pick_variant(variants)
 
+
+# ---------------------------------------------------------------------------
+# Tier-1 intent phrase tables (word-boundary matched, never raw substrings).
+# Ambiguous single words ("log", "special", "unique", "ability", "future",
+# "upcoming", "voice", "sync", "native", "binary", "exam", "plan", "next",
+# "task") are intentionally excluded and represented by specific phrases.
+# ---------------------------------------------------------------------------
+_TIER1_SELF_IDENTITY_PHRASES = (
+    "tomar somporke", "nijer somporke", "tumi ke", "about you", "yourself",
+    "who are you", "tell me about you", "tell me about yourself",
+    "what can you do", "what can you do for me",
+    "tomar kaj ki", "tomar kichu kaj", "kaj korte hobe", "kaj korte pari",
+    "ababe koro", "abo koro", "abo koro na",
+)
+
+_TIER1_PENDING_PHRASES = (
+    "my task", "my tasks", "pending task", "pending tasks", "task list",
+    "list tasks", "show tasks", "show my tasks", "what are my tasks",
+    "task ache", "tasks ache", "task ase", "tasks ase", "amar task", "amar tasks",
+    "exam schedule", "exam date", "exam kobe", "exams kobe", "porikkha kobe",
+    "porikkha", "show my exams", "list my exams",
+    "amar ki kaj", "amar ki kaaj", "ki kaj ache", "ki kaj ase", "ki kaj",
+    "kaj ache", "kaj ase", "amar ki kaj ache", "what should i do",
+    "upcoming events", "upcoming exams", "next task", "next exam", "next class",
+    "next deadline", "what's next", "whats next", "korte hobe", "baki ache",
+    "amar kaj", "my plan", "amar plan",
+    "আমার কাজ", "আমার কাজ কি", "আমার কাজ কি আছে", "কি কাজ", "কাজ আছে",
+    "পরীক্ষা", "শেডিউল", "প্ল্যান", "বাকি", "করতে হবে",
+)
+
+_TIER1_DONE_PHRASES = (
+    "sesh korsi", "ses korsi", "sesh korlam", "ki korlam",
+    "sara din ki", "ajke ki korsi", "what did i do", "what have i done",
+    "today log", "daily log", "activity log", "today's activity",
+    "todays activity", "track record", "ajke ki", "sara din", "korte pari",
+    "completed today", "done today", "show log", "show my log",
+    "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম", "আজকের লগ",
+    "গতিবিধি", "ট্র্যাক রেকর্ড", "লগ", "আজকে কি", "সারা দিন", "করতে পারি",
+)
+
+_TIER1_MEMORY_PHRASES = (
+    "amar somporke", "about me", "my memory", "amar memory",
+    "what do you know about me", "recall memory", "purber kaj",
+    "আমার সম্পর্কে", "আমার মেমরি", "আমার পূর্বের কাজ",
+)
+
+_TIER1_OVERVIEW_PHRASES = (
+    "sob kaj", "sob kisu", "full status", "total status", "full overview",
+    "complete overview", "overview", "everything", "sobar kaj", "sobar status",
+    "সব কাজ", "সব কিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
+    "টোটাল স্ট্যাটাস", "সবার",
+)
+
+_TIER1_ABOUT_PHRASES = (
+    "about you", "about yourself", "who are you", "what are you",
+    "what is aether", "tumi ke", "apni ke", "tumi ki", "aether ki",
+    "aether kemon", "aether ki shob", "tell me about you",
+    "tell me about yourself",
+)
+
+_TIER1_CANDO_PHRASES = (
+    "what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj",
+)
+
+_TIER1_TRACK_PHRASES = (
+    "track my daily work", "can you track my work", "track daily activity",
+    "track daily work", "track my work", "track my", "track daily",
+    "daily work", "daily workflow", "can you track", "daily activity tracking",
+)
+
+_TIER1_USP_PHRASES = (
+    "usp", "usps", "why aether", "advantage of aether", "aether advantage",
+    "benefit of aether", "benefits of aether", "aether features",
+    "features of aether", "your features", "feature list", "what features",
+    "your capabilities", "capabilities",
+)
+
+_TIER1_ROADMAP_PHRASES = (
+    "roadmap", "future roadmap", "future plans", "future updates",
+    "future features", "upcoming features", "upcoming updates",
+    "upcoming roadmap", "what's coming", "whats coming", "ki ashbe",
+    "next version", "next release", "updates roadmap", "future ideas",
+    "voice wake word", "voice wake-word", "wake word", "voice assistant",
+    "voice assistant feature", "voice control", "offline voice",
+    "speech recognition", "speech to text", "speech-to-text",
+    "pomodoro", "pomodoro timer", "pomodoro analytics",
+    "productivity analytics", "weekly reports", "calendar sync",
+    "cross device sync", "cross-device sync", "cross device",
+    "sync features", "native binary", "compiled binary",
+    "binary distribution", "native app",
+)
+
+_SELF_QUERY_GROUPS = (
+    _TIER1_ABOUT_PHRASES,
+    _TIER1_CANDO_PHRASES,
+    _TIER1_TRACK_PHRASES,
+    _TIER1_USP_PHRASES,
+    _TIER1_ROADMAP_PHRASES,
+)
+
+# Expanded activity-query blacklist: a reply containing these tokens is a
+# question/command/new intent, not an answer to "what are you doing now?".
+_ACTIVITY_STOPWORDS = frozenset((
+    "what", "when", "where", "which", "who", "why", "how", "list", "show",
+    "tell", "help", "add", "delete", "remove", "complete", "open", "remember",
+    "done", "finish", "finished", "sesh", "shesh", "korechi", "korsi",
+    "schedule", "tasks", "kobe", "kothay", "kemon", "koto", "koyta", "ki",
+    "bolo", "dekhaw", "dekhate",
+    "কি", "কবে", "কোথায়", "কেমন", "কত", "বলো", "দেখাও", "তালিকা",
+))
+
+_ACTIVITY_SKIP_PHRASES = frozenset((
+    "skip", "skip it", "skip koro", "skip please", "cancel", "cancel it",
+    "cancel koro", "cancel please", "never mind", "nevermind", "leave it",
+    "forget it", "no", "nope", "na", "na na", "na lagbe", "lagbe na",
+    "bad dao", "bad dao na", "thak", "thak na", "no thanks", "no thank you",
+    "nothing", "nothing much", "kisu na", "kichu na", "kisu nai", "kichu nai",
+    "স্কিপ", "ক্যান্সেল", "বাদ দাও", "থাক", "থাক না", "না", "কিছু না",
+))
+
+# Candidate words that must never be persisted as a user's name.
+_NAME_REJECT_WORDS = frozenset((
+    "friend", "aether", "doing", "good", "fine", "here", "ready", "tired",
+    "busy", "coding", "studying", "reading", "writing", "sleeping", "playing",
+    "working", "eating", "drinking", "running", "walking", "listening",
+    "watching", "thinking", "learning", "practicing", "gaming", "chatting",
+    "talking", "sitting", "resting", "cooking", "cleaning", "exercising",
+    "sleepy", "hungry", "thirsty", "happy", "sad", "bored", "stressed",
+    "okay", "ok", "not", "feeling", "going", "coming", "back", "done",
+    "finished", "searching", "browsing", "scrolling",
+))
 
 _NAME_CAPTURE_RE = re.compile(
-    r"^\s*(?:amar\s+nam|amar\s+name|my\s+name\s+is|i\s+am|i'm|im|call\s+me|আমার\s+নাম)\s+([A-Za-zঀ-৿][A-Za-zঀ-৿ .'-]{0,38}?)\s*[.!?।]*\s*$",
+    r"^\s*(?:amar\s+nam|amar\s+name|my\s+name\s+is|call\s+me(?:\s+like)?|আমার\s+নাম)\s+([A-Za-zঀ-৿][A-Za-zঀ-৿ .'-]{0,38}?)\s*[.!?।]*\s*$",
     re.IGNORECASE,
 )
+
+
+def _clear_pending_activity(session: ChatSession | None = None) -> None:
+    (session or _default_session).clear_pending_activity()
+
+
+def _classify_tier1_intent(norm: str) -> str | None:
+    """Return pending/done/memory/overview for a normalized message, else None."""
+    if not norm:
+        return None
+    if _has_any_phrase(norm, _TIER1_PENDING_PHRASES):
+        return "pending"
+    if _has_any_phrase(norm, _TIER1_DONE_PHRASES):
+        return "done"
+    if _has_any_phrase(norm, _TIER1_MEMORY_PHRASES):
+        return "memory"
+    if _has_any_phrase(norm, _TIER1_OVERVIEW_PHRASES):
+        return "overview"
+    return None
+
+
+def _is_non_activity_message(raw: str, norm: str, words: list[str]) -> bool:
+    """True when the message is a new intent/query/command, not activity reply."""
+    if not norm:
+        return True
+    if raw.startswith(("/", "+")) or _NAME_CAPTURE_RE.match(raw):
+        return True
+    words_set = set(words)
+    if words_set & _ACTIVITY_STOPWORDS:
+        return True
+    if raw.rstrip().endswith(("?", "？")):
+        return True
+    if any(_has_phrase(norm, t) for t in _TASK_ADD_TRIGGERS):
+        return True
+    if (
+        any(t in words_set for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "tarikh"))
+        and any(t in words_set for t in _TASK_ADD_BARE)
+    ):
+        return True
+    if _fuzzy_match_group(norm, _TIER1_SCHEDULE, threshold=0.82):
+        return True
+    if _has_any_phrase(norm, _TIER1_SELF_IDENTITY_PHRASES):
+        return True
+    if _classify_tier1_intent(norm) is not None:
+        return True
+    if any(_has_any_phrase(norm, group) for group in _SELF_QUERY_GROUPS):
+        return True
+    return _fuzzy_match_group(norm, _TIER1_GREETINGS) or _fuzzy_match_group(norm, _TIER1_REACTIONS)
+
+
+def _consume_pending_activity(
+    raw: str,
+    norm: str,
+    words: list[str],
+    session: ChatSession | None = None,
+) -> tuple[bool, str | None]:
+    """Handle the awaiting-activity FSM turn.
+
+    Returns (True, reply) if the FSM consumed the message, or (False, None) to
+    let normal routing continue (expired state, skip/cancel, or a new intent).
+    """
+    sess = session or _default_session
+    if sess.state.get("pending_state") != "awaiting_current_activity":
+        return False, None
+    try:
+        armed_at = float(sess.state.get("pending_state_at") or 0.0)
+    except (TypeError, ValueError):
+        armed_at = 0.0
+    age = time.monotonic() - armed_at
+    if armed_at <= 0.0 or age > _ACTIVITY_FSM_TTL_SEC:
+        _clear_pending_activity(sess)
+        return False, None
+    if not norm:
+        return False, None
+
+    low_raw = _normalize_phrase(raw)
+    if (
+        low_raw in _ACTIVITY_SKIP_PHRASES
+        or norm in _ACTIVITY_SKIP_PHRASES
+        or bool(set(low_raw.split()) & {"skip", "cancel", "স্কিপ", "ক্যান্সেল"})
+    ):
+        _clear_pending_activity(sess)
+        return True, "Skipped — no activity was logged. What would you like to do next?"
+
+    if _is_non_activity_message(raw, norm, words):
+        _clear_pending_activity(sess)
+        return False, None
+
+    _clear_pending_activity(sess)
+    label, cat = _normalize_activity_label(raw)
+    memory.record_actual_activity(label, category=cat)
+    if cat == "study":
+        return True, f"Logged '{label}' under What I Did. Keep up the focus!"
+    return True, f"Logged '{label}' under What I Did."
 
 
 def _try_set_user_name_from_chat(user_text: str, cfg: dict | None = None) -> str | None:
@@ -702,7 +1294,10 @@ def _try_set_user_name_from_chat(user_text: str, cfg: dict | None = None) -> str
     if not m:
         return None
     candidate = m.group(1).strip(" .,'\"-!?:")
-    if not candidate or candidate.lower() in ("friend", "aether", "doing", "good", "fine", "here", "ready", "tired", "busy"):
+    if not candidate:
+        return None
+    cand_low = candidate.lower()
+    if cand_low in _NAME_REJECT_WORDS or cand_low.split()[0] in _NAME_REJECT_WORDS:
         return None
     # Title-case Latin names if all-lowercase
     if candidate.isascii() and candidate.islower():
@@ -713,42 +1308,45 @@ def _try_set_user_name_from_chat(user_text: str, cfg: dict | None = None) -> str
     return f"Nice to meet you, {saved}! I've saved your name. How can I help today?"
 
 
-def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | None:
+def try_tier1_instant_reply(
+    user_text: str,
+    cfg: dict | None = None,
+    session: ChatSession | None = None,
+) -> str | None:
     """Return an instant (<5ms) reply for name capture, greetings, identity, schedule, or reactions."""
+    sess = session or _default_session
     raw = (user_text or "").strip()
     if not raw or raw.startswith(("/", "+")):
         return None
 
     cfg = cfg or config.get_agent_config()
+
+    norm = _normalize_tier1(raw)
+    words = norm.split()
+
+    # 2-step Planning -> Actual Activity Log FSM. Runs BEFORE name capture so
+    # "I am coding" is logged as an activity and never saved as a name.
+    consumed, fsm_reply = _consume_pending_activity(raw, norm, words, session=sess)
+    if consumed:
+        return fsm_reply
+
     name_ack = _try_set_user_name_from_chat(raw, cfg)
     if name_ack is not None:
         return name_ack
 
-    # 2-step Planning -> Actual Activity Log FSM.
-    # If we're awaiting the user's current activity after they added a task,
-    # handle that reply before anything else.
-    if _SESSION_STATE.get("pending_state") == "awaiting_current_activity":
-        _SESSION_STATE["pending_state"] = None
-        label, cat = _normalize_activity_label(raw)
-        memory.record_actual_activity(label, category=cat)
-        if cat == "study":
-            return f"Logged '{label}' under What I Did. Keep up the focus!"
-        return f"Logged '{label}' under What I Did."
-
-    norm = _normalize_tier1(raw)
-    words = norm.split()
     if not norm:
         return None
 
     # Never intercept pure-mutation/action commands that require Tier 3 tools.
     # ("add" was removed here so the task-creation block below can intercept it.)
-    if any(w in ("done", "complete", "finish", "finished", "delete", "remove",
+    if any(w in ("done", "complete", "finish", "finished", "sesh", "shesh",
+                 "korechi", "korsi", "delete", "remove",
                  "remember", "open", "movie", "game", "khelsi", "deksi", "porsi", "studied")
                for w in words):
         return None
 
     # 0. Natural-language task creation (zero-LLM, persists to tasks.json)
-    _has_task_trig = any(t in norm for t in _TASK_ADD_TRIGGERS)
+    _has_task_trig = any(_has_phrase(norm, t) for t in _TASK_ADD_TRIGGERS)
     _has_date_tok = any(t in words for t in ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "kalker", "ajke", "tarikh")) or "24 tarikh" in norm
     _has_bare_trig = any(t in words for t in _TASK_ADD_BARE)
 
@@ -767,9 +1365,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
             title_src = " ".join(w.capitalize() for w in title_src.split())
             if not title_src:
                 return "Please name the task. Example: 'add task kal exam'."
-            due_date = memory.resolve_relative_date(raw)
-            if not due_date:
-                return "Could not tell which day. Example: 'add task kal exam'."
+            due_date = memory.resolve_relative_date(raw) or datetime.now().strftime("%Y-%m-%d")
             # Deduplicate: same normalized title + same due date -> no second copy.
             norm_title = title_src.strip().lower()
             existing = [
@@ -780,8 +1376,10 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
                 return f"Task '{title_src}' for {due_date} already exists."
             task = memory.add_task(title_src, due_date=due_date)
             # Arm the follow-up: ask what the user is doing right now.
-            _SESSION_STATE["pending_state"] = "awaiting_current_activity"
-            _SESSION_STATE["last_task"] = task
+            with sess._lock:
+                sess.state["pending_state"] = "awaiting_current_activity"
+                sess.state["pending_state_at"] = time.monotonic()
+                sess.state["last_task"] = task
             # Motivation is reserved for study/exam/productive work only.
             if _is_leisure_task(title_src):
                 return f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
@@ -793,7 +1391,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
             return (
                 f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return f"Task saved (due {memory.resolve_relative_date(raw) or 'today'}). What are you doing right now?"
 
     name = _resolve_user_name(cfg) or "Friend"
@@ -815,113 +1413,14 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
         return " ".join(parts)
 
     # 2. Self-Identity Intent (HIGHEST PRIORITY — BEFORE Memory Intent)
-    # Explicit AI-referring phrases ONLY; bare "somporke" or "about" must NEVER match memory.
-    _SELF_IDENTITY_KWS = (
-        "tomar somporke", "nijer somporke", "tumi ke", "about you", "yourself",
-        "who are you", "tell me about you", "teel me about you",
-        "what can you do", "what can you do for me",
-        "tomar kaj ki", "tomar kichu kaj", "kaj korte hobe", "kaj korte pari",
-        "ababe koro", "abo koro", "abo koro na", "abo koro",
-        "tell me about yourself", "teel me about you",
-    )
-    norm_lower = norm.lower()
-    for phrase in _SELF_IDENTITY_KWS:
-        if phrase in norm_lower:
-            # Exact match for self-identity — return identity card immediately
-            return AETHER_IDENTITY_CARD
+    # Word-boundary phrase matching only: "biology" must never hit "log", and
+    # ambiguous single words are replaced by explicit phrases.
+    if _has_any_phrase(norm, _TIER1_SELF_IDENTITY_PHRASES):
+        # Exact match for self-identity — return identity card immediately
+        return AETHER_IDENTITY_CARD
 
     # UNIVERSAL WORK & MEMORY ROUTER (4 intents, instant <5ms)
-    # A. Pending / Future Tasks & Exams
-    _PENDING_KWS = (
-        "task", "tasks", "taskes", "upcoming", "next", "future", "pending",
-        "baki", "korte hobe", "korte hobe", "amar ki kaj", "amar ki kaaj",
-        "ki kaj", "ki kaj ase", "kaj ase", "exam", "exams", "schedule",
-        "plan", "plans", "what should i do", "what should i do", "next task",
-        "আমার কাজ", "আমার কাজ কি", "আমার কাজ কি আছে", "কি কাজ", "কাজ আছে",
-        "পরীক্ষা", "শেডিউল", "প্ল্যান", "বাকি", "করতে হবে"
-    )
-    # B. Completed Tasks & Today's Activity Log
-    _DONE_KWS = (
-        "sesh korsi", "ses korsi", "sesh korlam", "done", "completed", "finished",
-        "ki korlam", "ki korlam", "sara din ki", "ajke ki korsi", "ajke ki korlam",
-        "what did i do", "today log", "activity", "track record", "log", "logs",
-        "ajke ki", "sara din", "korte pari",
-        "শেষ করলাম", "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম",
-        "আজকে কি করলাম", "আজকের লগ", "গতিবিধি", "ট্র্যাক রেকর্ড", "লগ", "লগস",
-        "আজকে কি", "সারা দিন", "করতে পারি"
-    )
-    # C. Saved Memory & Past Records
-    _MEMORY_KWS = (
-        "amar somporke", "about me", "my memory", "amar memory",
-        "what do you know about me", "recall memory", "purber kaj",
-        "আমার সম্পর্কে", "আমার মেমরি", "আমার পূর্বের কাজ",
-    )
-    # D. Complete Overview
-    _OVERVIEW_KWS = (
-        "sob kaj", "sob kisu", "full status", "overview",
-        "total", "total status", "sobar",
-        "সব কাজ", "সব কিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
-        "টোটাল", "টোটাল স্ট্যাটাস", "সবার"
-    )
-
-    # Check for intent matches (Banglish/English/Bengali supported via normalization)
-    words_set = set(words)
-    matched_intent = None
-
-    # Check multi-word phrases first (higher priority)
-    if any(phrase in norm for phrase in (
-        "amar ki kaj", "amar ki kaaj", "ki kaj ase", "ki kaj ase",
-        "sesh korsi", "ses korsi", "sesh korlam", "ki korlam", "ki korlam",
-        "sara din ki", "ajke ki korsi", "what did i do", "today log",
-        "amar somporke", "about me", "my memory", "amar memory",
-        "what do you know about me", "recall memory", "purber kaj",
-        "sob kaj", "sob kisu", "full status", "total status",
-        " সব কাজ", " সব কিছু", " পূর্ণ স্ট্যাটাস", " সবকিছু", " ওভারভিউ",
-        " টোটাল", " টোটাল স্ট্যাটাস", " সবার"
-    )):
-        # Check each category
-        for phrase in ("amar ki kaj", "amar ki kaaj", "ki kaj ase", "ki kaj ase",
-                       "আমার কাজ", "আমার কাজ কি", "আমার কাজ কি আছে", "কি কাজ", "কাজ আছে",
-                       "পরীক্ষা", "শেডিউল", "প্ল্যান", "বাকি", "করতে হবে"):
-            if phrase in norm:
-                matched_intent = "pending"
-                break
-        if not matched_intent:
-            for phrase in ("sesh korsi", "ses korsi", "sesh korlam", "ki korlam", "ki korlam",
-                          "sara din ki", "ajke ki korsi", "what did i do", "today log",
-                          "ajke ki", "sara din", "korte pari",
-                          "শেষ করলাম", "শেষ করলাম", "কি করলাম", "সারা দিন কি", "আজকে কি করলাম",
-                          "আজকে কি করলাম", "আজকের লগ", "গতিবিধি", "ট্র্যাক রেকর্ড", "লগ", "লগস",
-                          "আজকে কি", "সারা দিন", "করতে পারি"):
-                if phrase in norm:
-                    matched_intent = "done"
-                    break
-        if not matched_intent:
-            for phrase in ("amar somporke", "about me", "my memory", "amar memory",
-                          "what do you know about me", "recall memory", "purber kaj",
-                          "আমার সম্পর্কে", "আমার মেমরি", "আমার পূর্বের কাজ"):
-                if phrase in norm:
-                    matched_intent = "memory"
-                    break
-        if not matched_intent:
-            for phrase in ("sob kaj", "sob kisu", "full status", "total status", "everything",
-                          "overview", "total", "sobar",
-                          "সব কাজ", "সবকিছু", "পূর্ণ স্ট্যাটাস", "সবকিছু", "ওভারভিউ",
-                          "টোটাল", "টোটাল স্ট্যাটাস", "সবার"):
-                if phrase in norm:
-                    matched_intent = "overview"
-                    break
-
-    # Fallback: keyword-based matching if no phrase matched
-    if not matched_intent:
-        if any(kw in words_set or kw in norm for kw in _PENDING_KWS):
-            matched_intent = "pending"
-        elif any(kw in words_set or kw in norm for kw in _DONE_KWS):
-            matched_intent = "done"
-        elif any(kw in words_set or kw in norm for kw in _MEMORY_KWS):
-            matched_intent = "memory"
-        elif any(kw in words_set or kw in norm for kw in _OVERVIEW_KWS):
-            matched_intent = "overview"
+    matched_intent = _classify_tier1_intent(norm)
 
     if matched_intent:
         snap = memory.get_context_snapshot()
@@ -955,7 +1454,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
 
         elif matched_intent == "done":
             # B. Completed Tasks & Today's Activity Log
-            parts = [f"Today's completed work & activity log:"]
+            parts = ["Today's completed work & activity log:"]
             if completed_today:
                 comp_lines = [f"  ✓ {t['title']}" for t in completed_today]
                 parts.append(f"Completed tasks ({len(completed_today)}):")
@@ -1007,7 +1506,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
                 parts.append("\nNo pending tasks!")
             # Events
             if events:
-                parts.append(f"\nUpcoming exams/events:")
+                parts.append("\nUpcoming exams/events:")
                 for e in events[:5]:
                     parts.append(f"  • {e['title']} ({e.get('when', 'upcoming')})")
             # Completed today
@@ -1028,48 +1527,19 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
             return "\n".join(parts)
 
     # SELF / FEATURE / USP / ROADMAP QUERIES — instant answers from AETHER_IDENTITY_CARD
-    # Match questions about identity, features, USPs, roadmap, tracking ability, etc.
-    _SELF_FEATURE_KWS = (
-        "about you", "about yourself", "who are you", "what are you", "what is aether",
-        "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon",
-        "what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj",
-        "can you track", "track my", "track daily", "daily work", "daily workflow",
-        "track my daily work", "can you track my work", "track daily activity",
-        "usp", "usps", "special", "unique", "advantage", "benefit", "why aether",
-        "features", "feature list", "what features", "capabilities", "ability",
-        "future", "roadmap", "upcoming", "updates", "next version", "ki ashbe",
-        "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics",
-        "sync", "binary", "native", "binary", "cross device", "calendar sync",
-        "teel me", "tell me about", "tell me about you", "teel me about you",
-        "about aether", "aether ki", "aether ki shob", "aether kemon"
-    )
-
-    # SELF / FEATURE / USP / ROADMAP QUERIES — instant answers from AETHER_IDENTITY_CARD
-    if any(phrase in norm for phrase in (
-        "about you", "about yourself", "who are you", "what are you", "what is aether",
-        "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon",
-        "what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj",
-        "can you track", "track my", "track daily", "daily work", "daily workflow",
-        "track my daily work", "can you track my work", "track daily activity",
-        "usp", "usps", "special", "unique", "advantage", "benefit", "why aether",
-        "features", "feature list", "what features", "capabilities", "ability",
-        "future", "roadmap", "upcoming", "updates", "next version", "ki ashbe",
-        "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics",
-        "sync", "binary", "native", "binary", "cross device", "calendar sync",
-        "teel me", "tell me about", "tell me about you", "teel me about you",
-        "about aether", "aether ki", "aether ki shob", "aether kemon"
-    )) or any(kw in words_set or kw in norm for kw in _SELF_FEATURE_KWS):
+    # Word-boundary phrase matching only; vague single words never trigger this.
+    if any(_has_any_phrase(norm, group) for group in _SELF_QUERY_GROUPS):
         # Build a focused answer from AETHER_IDENTITY_CARD
         parts = []
-        if any(kw in norm for kw in ("about you", "about yourself", "who are you", "what are you", "what is aether", "tumi ke", "apni ke", "tumi ki", "aether ki", "aether kemon")):
+        if _has_any_phrase(norm, _TIER1_ABOUT_PHRASES):
             parts.append("I'm Aether — your 100% offline local AI companion built into your Ubuntu desktop. I run on local Ollama LLMs with a native GTK/WebKit2 shell and top-bar tray daemon. No cloud, zero data leaks.")
-        if any(kw in norm for kw in ("what can you do", "what do you do", "tomar kaj ki", "tomar kichu kaj", "what can you do", "what do you do")):
+        if _has_any_phrase(norm, _TIER1_CANDO_PHRASES):
             parts.append("I manage your tasks & exams with future dates, auto-sort them, roll over daily. I run a visual Workflow board (What to Do vs What I Did) that animates your planned vs actual activities. I remember your name, facts, exams, and daily logs locally. I run proactive check-ins with mini-popups, deadline nudges, and a 25-min focus timer. I understand English, Banglish, and Bengali — always reply in crisp English.")
-        if any(kw in norm for kw in ("track my daily work", "track daily work", "track daily", "daily work", "daily workflow", "can you track", "track my", "track daily activity")):
+        if _has_any_phrase(norm, _TIER1_TRACK_PHRASES):
             parts.append("YES — I track your daily work, tasks, exams, and workflow automatically. My Workflow board shows What to Do (planned tasks + exams) vs What I Did (completed tasks + logged activities like study, coding, gaming, breaks). It rolls over daily, keeps history, and the AI compares planned vs actual for insights.")
-        if any(kw in norm for kw in ("usp", "usps", "special", "unique", "advantage", "benefit", "why aether", "features", "feature list", "what features", "capabilities", "ability", "what can you do", "what do you do", "tomar kaj ki")):
+        if _has_any_phrase(norm, _TIER1_USP_PHRASES):
             parts.append("My USPs: 100% offline privacy (zero cloud, all data on your machine), zero subscription fees (free forever), sub-second hybrid speed (Tier 1 <5ms, Tier 2 <0.6s, Tier 3 full tools), proactive accountability (deadline nudges, distraction-aware coaching, 25-min focus timer) instead of passive waiting.")
-        if any(kw in norm for kw in ("future", "roadmap", "upcoming", "updates", "next version", "ki ashbe", "what's coming", "whats coming", "voice", "speech", "pomodoro", "analytics", "sync", "binary", "native", "cross device", "calendar sync")):
+        if _has_any_phrase(norm, _TIER1_ROADMAP_PHRASES):
             parts.append("Roadmap: Voice wake-word & offline speech-to-text, smart Pomodoro analytics & weekly productivity reports, cross-device/calendar sync (CalDAV, Google Calendar, iCal), one-click compiled native binary distribution for Ubuntu.")
         if not parts:
             # General identity/feature question
@@ -1082,16 +1552,16 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
     if _fuzzy_match_group(norm, _TIER1_GREETINGS):
         snap = memory.get_context_snapshot()
         pending_count = len(snap.get("pending_tasks", []))
-        if "good night" in norm or "শুভ রাত্রি" in norm:
+        if _has_phrase(norm, "good night") or _has_phrase(norm, "শুভ রাত্রি"):
             return f"Good night, {name}! Rest well and recharge for tomorrow."
-        if "assalamu alaikum" in norm or "আসসালামু আলাইকুম" in norm:
+        if _has_phrase(norm, "assalamu alaikum") or _has_phrase(norm, "আসসালামু আলাইকুম"):
             return f"Wa alaikum assalam, {name}! How are you doing today?"
-        if "subho sokal" in norm or "শুভ সকাল" in norm or "good morning" in norm:
+        if _has_phrase(norm, "subho sokal") or _has_phrase(norm, "শুভ সকাল") or _has_phrase(norm, "good morning"):
             hint_en = f" You have {pending_count} pending task(s) today." if pending_count else ""
             return f"Good morning, {name}!{hint_en} Ready to make today a great one?"
 
         hint_en = f" ({pending_count} task(s) on your list)" if pending_count else ""
-        return _pick_variant([
+        return sess.pick_variant([
             f"Hey {name}! Doing great — how's your day going?{hint_en}",
             f"Hi {name}! I'm right here and ready to help. What are you up to?",
             f"Doing awesome, {name}! How are things on your end?{hint_en}",
@@ -1099,7 +1569,7 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
 
     # 4. Casual reactions
     if _fuzzy_match_group(norm, _TIER1_REACTIONS):
-        return _pick_variant([
+        return sess.pick_variant([
             f"Anytime, {name}! Let me know whenever you need anything.",
             "Got it! I'm right here whenever you want to jump back in.",
             f"Sounds good, {name}! Keep up the momentum.",
@@ -1108,36 +1578,55 @@ def try_tier1_instant_reply(user_text: str, cfg: dict | None = None) -> str | No
     return None
 
 
-def classify_chat_tier(user_text: str, cfg: dict | None = None) -> int:
-    """Classify a message into Tier 1 (instant), Tier 2 (fast LLM, tools=None), or Tier 3 (tools)."""
+def route_message(
+    user_text: str,
+    cfg: dict | None = None,
+    session: ChatSession | None = None,
+) -> tuple[int, str | None]:
+    """Route a message exactly once and return ``(tier, instant_reply)``.
+
+    Tier-1 attempts (FSM, name capture, instant answers) run here once so
+    callers never invoke both ``try_tier1_instant_reply`` and
+    ``classify_chat_tier`` for the same message and duplicate side effects.
+    """
     raw = (user_text or "").strip()
     if not raw:
-        return 1
-    if try_tier1_instant_reply(raw, cfg) is not None:
-        return 1
+        return 1, None
+    if session is None:
+        instant = try_tier1_instant_reply(raw, cfg)
+    else:
+        instant = try_tier1_instant_reply(raw, cfg, session=session)
+    if instant is not None:
+        return 1, instant
     if raw.startswith(("/", "+")):
-        return 3
+        return 3, None
     norm = re.sub(r"[?!.,。~]+", " ", raw.lower())
     norm = re.sub(r"\s+", " ", norm).strip()
     words = norm.split()
-    if any(p in norm for p in _TIER3_PHRASES):
-        return 3
+    if _has_any_phrase(norm, _TIER3_PHRASES):
+        return 3, None
     if any(kw in words for kw in _TIER3_FORCE_KEYWORDS):
-        return 3
-    return 2
+        return 3, None
+    return 2, None
+
+
+def classify_chat_tier(
+    user_text: str,
+    cfg: dict | None = None,
+    session: ChatSession | None = None,
+) -> int:
+    """Classify a message into Tier 1 (instant), Tier 2 (fast LLM, tools=None), or Tier 3 (tools)."""
+    return route_message(user_text, cfg, session=session)[0]
 
 
 def build_tier2_prompt(cfg: dict, user_text: str = "") -> str:
     """Ultra-compact 2-short-line prompt for normal chat (no JSON dump, zero tools)."""
-    lang_rule = _language_directive(cfg.get("language", config.DEFAULT_LANGUAGE), user_text)
-    name = _resolve_user_name(cfg) or "the user"
     # Inject compact live memory snapshot from memory.py
     snap = memory.get_context_snapshot()
     pending = snap.get("pending_tasks", [])
     events = snap.get("upcoming_events", [])
     today = datetime.now().strftime("%Y-%m-%d")
     completed_today = [t for t in memory.load_tasks() if t.get("status") == "completed" and t.get("due_date") == today]
-    actual_today = memory.get_actual_activities(today)
     profile = memory.load_profile()
     facts = profile.get("facts", [])
     context_lines = []
@@ -1151,7 +1640,6 @@ def build_tier2_prompt(cfg: dict, user_text: str = "") -> str:
         context_lines.append(f"Logged today: {len(memory.get_actual_activities(today))} activities")
     if facts:
         context_lines.append(f"Memory facts: {len(facts)} — " + "; ".join(facts[-3:]))
-    context_snapshot = " | ".join(context_lines) if context_lines else "(empty)"
     return (
         f"You are Aether, the user's 100% offline local AI companion built into their Ubuntu desktop app with full access to their Tasks, Workflow tracker (What to Do vs What I Did), Local Memory, Focus Timer, and Proactive Check-in daemon. NEVER claim you lack access to their personal tasks or cannot track their daily work. Always reply in clear, natural English.\n"
         f"Live context: {' | '.join(context_lines) if context_lines else '(empty)'}\n"
@@ -1170,22 +1658,110 @@ def _chat_kwargs(model: str, tier: int = 3) -> dict:
     - Tier 2 uses num_ctx=512, num_predict=140, temperature=0.7 for <0.6s replies.
     - keep_alive='1h' keeps the model hot in RAM between turns.
     - think=False skips slow hidden reasoning on thinking-capable models.
+    - timeout bounds each request (real Client applies it at transport level).
     """
     if tier == 2:
         opts = {"num_ctx": _TIER2_NUM_CTX, "num_predict": _TIER2_NUM_PREDICT, "temperature": 0.7}
     else:
         opts = {"num_ctx": _NUM_CTX}
-    kw: dict = {"keep_alive": _KEEP_ALIVE, "options": opts}
+    kw: dict = {"keep_alive": _KEEP_ALIVE, "options": opts, "timeout": _CHAT_TIMEOUT_SEC}
     if _supports_thinking(model):
         kw["think"] = False
     return kw
 
 
+def _partial_tag_suffix_len(buf: str, tags: tuple[str, ...]) -> int:
+    """Length of the longest suffix of `buf` that is a prefix of any tag."""
+    low = buf.lower()
+    max_len = min(len(low), max(len(t) for t in tags) - 1)
+    for k in range(max_len, 0, -1):
+        tail = low[-k:]
+        if any(tag.startswith(tail) for tag in tags):
+            return k
+    return 0
+
+
+class _ThinkStreamFilter:
+    """Incremental think-tag stripper safe for tags split across chunks.
+
+    Keeps only a small tail buffer (max tag length - 1) when a chunk ends with
+    a possible partial tag, so streamed reasoning never leaks into display.
+    """
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+        self._started = False
+
+    def _emit(self, out: list[str], piece: str) -> None:
+        if not piece:
+            return
+        if not self._started:
+            piece = piece.lstrip()
+            if not piece:
+                return
+            self._started = True
+        out.append(piece)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            low = self._buf.lower()
+            if self._in_think:
+                hits = [(low.find(t), t) for t in _THINK_CLOSE_TAGS if low.find(t) != -1]
+                if hits:
+                    idx, tag = min(hits)
+                    self._buf = self._buf[idx + len(tag):].lstrip()
+                    self._in_think = False
+                    continue
+                keep = _partial_tag_suffix_len(self._buf, _THINK_CLOSE_TAGS)
+                self._buf = self._buf[-keep:] if keep else ""
+                break
+            hits = [(low.find(t), t) for t in _THINK_OPEN_TAGS if low.find(t) != -1]
+            if hits:
+                idx, tag = min(hits)
+                self._emit(out, self._buf[:idx])
+                self._buf = self._buf[idx + len(tag):]
+                self._in_think = True
+                continue
+            keep = _partial_tag_suffix_len(self._buf, _THINK_OPEN_TAGS)
+            if keep:
+                self._emit(out, self._buf[:-keep])
+                self._buf = self._buf[-keep:]
+            else:
+                self._emit(out, self._buf)
+                self._buf = ""
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        """Emit any buffered plain text at end-of-stream (drop open think)."""
+        self._in_think = False
+        rest = self._buf
+        self._buf = ""
+        if not rest:
+            return ""
+        if not self._started:
+            rest = rest.lstrip()
+            if rest:
+                self._started = True
+        return rest
+
+
 def _strip_think(text: str, strip_edges: bool = True) -> str:
-    """Remove qwen3-style [think]...[/think] reasoning from display text."""
+    """Remove  thinking...</think> and [think]...[/think] reasoning blocks."""
     if not text:
         return text
-    cleaned = _think_re.sub("", text, count=1)
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    # Truncated output: drop from an unclosed opening think tag to the end.
+    unclosed = _THINK_UNCLOSED_RE.search(cleaned)
+    if unclosed:
+        cleaned = cleaned[:unclosed.start()]
+    # Remove stray unmatched closing tags.
+    cleaned = _THINK_STRAY_CLOSE_RE.sub("", cleaned)
     return cleaned.strip() if strip_edges else cleaned
 
 
@@ -1345,10 +1921,11 @@ def compare_workflow_sync(cfg: dict | None = None, date_str: str | None = None) 
         "Praise completed goals and gently highlight any unplanned detours or next priority."
     )
     try:
-        model_name = _fast_model()
+        model_name = _default_session.fast_model()
         kw = _chat_kwargs(model_name, tier=2)
         kw["options"] = {"num_ctx": 1024, "num_predict": 320, "temperature": 0.4, "repeat_penalty": 1.18}
-        res = _get_client().chat(
+        res = _client_chat(
+            _default_session.client(),
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             **kw,
@@ -1357,7 +1934,7 @@ def compare_workflow_sync(cfg: dict | None = None, date_str: str | None = None) 
         if reply:
             sentences = re.split(r"(?<=[.!?])\s+", reply.strip())
             return " ".join(sentences[:3]).strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
     done_count = sum(1 for n in planned if n.get("status") == "completed")
@@ -1366,6 +1943,156 @@ def compare_workflow_sync(cfg: dict | None = None, date_str: str | None = None) 
     if detours:
         base += f" Unplanned detours: {', '.join(detours[:3])} — time to focus on the next priority!"
     return base
+
+
+# ---------------------------------------------------------------------------
+# Daily planner (Phase 1): LLM-drafted, template fallback (offline-first)
+# ---------------------------------------------------------------------------
+
+_PLANNER_PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+def _collect_daily_plan_inputs(date_str: str) -> dict:
+    """Gather local data for a day's plan. No LLM involved — pure reads."""
+    yesterday = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).date().isoformat()
+    return {
+        "date": date_str,
+        "rollover": memory.rollover_tasks(),
+        "pending": memory.pending_tasks(),
+        "events": memory.upcoming_events(7),
+        "dated_plans": [
+            p for p in memory.load_profile().get("plans", [])
+            if p.get("date") == date_str
+        ],
+        "yesterday_done": memory.completed_task_titles(yesterday),
+        "preferences": memory.load_profile().get("preferences", []),
+    }
+
+
+def _template_daily_plan(data: dict) -> str:
+    """Deterministic offline fallback plan (no model required)."""
+    today = data["date"]
+    focus = list(data["rollover"])
+    rollover_ids = {t.get("id") for t in data["rollover"]}
+    for t in data["pending"]:
+        if t.get("id") not in rollover_ids:
+            focus.append(t)
+    focus.sort(
+        key=lambda t: (
+            _PLANNER_PRIORITY_RANK.get(t.get("priority") or "medium", 1),
+            t.get("due_date") or "9999-99-99",
+        )
+    )
+    top = focus[:5]
+    if not top and not data["events"] and not data["dated_plans"]:
+        return "Light day — nothing scheduled. Add a task with /add or tell me what to plan."
+    lines = [f"Today ({today}):"]
+    for i, t in enumerate(top, 1):
+        due = t.get("due_date") or ""
+        if due and due < today:
+            due_txt = f" (overdue, was due {due})"
+        elif due:
+            due_txt = f" (due {due})"
+        else:
+            due_txt = ""
+        pri = " [high]" if t.get("priority") == "high" else ""
+        lines.append(f"{i}. {t.get('title')}{pri}{due_txt}")
+    if data["dated_plans"]:
+        lines.append("Planned: " + ", ".join(p.get("title", "") for p in data["dated_plans"][:3]))
+    if data["events"]:
+        lines.append("Events: " + ", ".join(e.get("title", "") for e in data["events"][:3]))
+    if data["yesterday_done"]:
+        lines.append("Yesterday you completed: " + ", ".join(data["yesterday_done"][:3]))
+    return "\n".join(lines)
+
+
+def _llm_daily_plan(data: dict) -> str | None:
+    """Ask the local model for the day's plan. Returns None on any failure."""
+    user_name = memory.get_user_name() or "Friend"
+    dated = data["date"]
+
+    def fmt_task(t: dict) -> str:
+        return (
+            f"- {t.get('title')} (due {t.get('due_date') or 'no date'}, "
+            f"priority {t.get('priority') or 'medium'})"
+        )
+
+    rollover_ids = {t.get("id") for t in data["rollover"]}
+    other_pending = [t for t in data["pending"] if t.get("id") not in rollover_ids]
+    parts = [
+        f"You are the daily planner for {user_name}. Draft today's plan for {dated}."
+    ]
+    if data["rollover"]:
+        parts.append("Overdue (carry-over):\n" + "\n".join(fmt_task(t) for t in data["rollover"][:6]))
+    if other_pending:
+        parts.append("Other pending:\n" + "\n".join(fmt_task(t) for t in other_pending[:6]))
+    if data["dated_plans"]:
+        parts.append("User's plans for today: " + ", ".join(p.get("title", "") for p in data["dated_plans"][:5]))
+    if data["events"]:
+        parts.append("Events: " + ", ".join(f"{e.get('title')} ({e.get('when', 'upcoming')})" for e in data["events"][:5]))
+    if data["yesterday_done"]:
+        parts.append("Completed yesterday: " + ", ".join(data["yesterday_done"][:5]))
+    if data["preferences"]:
+        parts.append("Preferences: " + "; ".join(data["preferences"][:3]))
+    parts.append(
+        "Reply with a short plain-text daily plan: one summary line, then at most 5 numbered focus items "
+        "(most important first; flag overdue items), optionally one 'Also' line for events. "
+        "No markdown, no headings, no extra commentary. If nothing is truly scheduled, "
+        "say exactly: Light day — nothing scheduled."
+    )
+    prompt = "\n".join(parts)
+    try:
+        model_name = _default_session.fast_model()
+        kw = _chat_kwargs(model_name, tier=2)
+        kw["options"] = {"num_ctx": 1536, "num_predict": 384, "temperature": 0.4, "repeat_penalty": 1.18}
+        res = _client_chat(
+            _default_session.client(),
+            model=model_name,
+            messages=[{"role": "user", "content": prompt}],
+            **kw,
+        )
+        return _strip_think((res.get("message") or {}).get("content", "")).strip() or None
+    except Exception:  # noqa: BLE001 - offline / model missing / timeout
+        return None
+
+
+def generate_daily_plan(date_str: str | None = None, force: bool = False) -> dict:
+    """Draft (or return the cached) daily plan for a date.
+
+    Offline-first: when the local model is unreachable, a deterministic
+    template plan is used instead. The result is persisted so it survives
+    restarts and can be regenerated on demand (`force=True`).
+    """
+    dated = date_str or datetime.now().strftime("%Y-%m-%d")
+    cached = memory.load_daily_plan(dated)
+    if cached and not force:
+        return cached
+
+    data = _collect_daily_plan_inputs(dated)
+    plan_text = _llm_daily_plan(data) if (data["pending"] or data["events"] or data["dated_plans"]) else None
+    source = "llm" if plan_text else "template"
+    if not plan_text:
+        plan_text = _template_daily_plan(data)
+
+    items: list[str] = []
+    seen: set[str] = set()
+    for t in data["rollover"] + data["pending"]:
+        key = str(t.get("id"))
+        if key not in seen:
+            seen.add(key)
+            items.append(t.get("title") or "")
+        if len(items) >= 5:
+            break
+
+    result = {
+        "date": dated,
+        "plan": plan_text,
+        "items": items,
+        "source": source,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    memory.save_daily_plan(dated, result)
+    return result
 
 
 def _maybe_auto_log_activity(user_text: str, called_tools: list[str]) -> None:
@@ -1382,141 +2109,138 @@ def _maybe_auto_log_activity(user_text: str, called_tools: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # streaming chat (sync generator — run inside a worker thread)
 # ---------------------------------------------------------------------------
+def _schedule_fact_extraction(
+    user_text: str,
+    assistant_reply: str,
+    session: ChatSession | None = None,
+) -> None:
+    """Debounce rapid replies and rate-limit background fact extraction."""
+    global _FACT_EXTRACT_TIMER, _FACT_EXTRACT_GENERATION
+    if not (user_text or "").strip() or not (assistant_reply or "").strip():
+        return
+    host = (session or _default_session).host()
+    fast = (session or _default_session).fast_model()
+    with _FACT_EXTRACT_LOCK:
+        if _FACT_EXTRACT_TIMER is not None:
+            _FACT_EXTRACT_TIMER.cancel()
+        _FACT_EXTRACT_GENERATION += 1
+        generation = _FACT_EXTRACT_GENERATION
+        now = time.monotonic()
+        delay = _FACT_EXTRACT_DEBOUNCE_SEC
+        if _FACT_EXTRACT_LAST_RUN > 0.0:
+            remaining = _FACT_EXTRACT_MIN_INTERVAL_SEC - (now - _FACT_EXTRACT_LAST_RUN)
+            delay = max(delay, remaining)
+        timer = threading.Timer(
+            delay,
+            _run_fact_extraction,
+            args=(
+                generation,
+                user_text,
+                assistant_reply,
+                host,
+                fast,
+            ),
+        )
+        timer.daemon = True
+        _FACT_EXTRACT_TIMER = timer
+        timer.start()
+
+
+def _run_fact_extraction(
+    generation: int,
+    user_text: str,
+    assistant_reply: str,
+    host: str,
+    model: str,
+) -> None:
+    global _FACT_EXTRACT_TIMER, _FACT_EXTRACT_LAST_RUN
+    with _FACT_EXTRACT_LOCK:
+        if generation != _FACT_EXTRACT_GENERATION:
+            return
+        now = time.monotonic()
+        if _FACT_EXTRACT_LAST_RUN > 0.0:
+            remaining = _FACT_EXTRACT_MIN_INTERVAL_SEC - (now - _FACT_EXTRACT_LAST_RUN)
+            if remaining > 0.0:
+                timer = threading.Timer(
+                    remaining,
+                    _run_fact_extraction,
+                    args=(generation, user_text, assistant_reply, host, model),
+                )
+                timer.daemon = True
+                _FACT_EXTRACT_TIMER = timer
+                timer.start()
+                return
+        _FACT_EXTRACT_TIMER = None
+        _FACT_EXTRACT_LAST_RUN = now
+    try:
+        facts = memory.extract_facts(user_text, assistant_reply, host, model)
+        if facts:
+            memory.log_activity("memory", f"learned {len(facts)} fact(s)")
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def is_casual_greeting(user_text: str) -> bool:
     """Backward-compatible helper: True when message routes to Tier 1 or Tier 2."""
     return classify_chat_tier(user_text) in (1, 2)
 
 
-def stream_chat(user_text: str) -> Generator[str, None, None]:
+def stream_chat(user_text: str, session: ChatSession | None = None) -> Generator[str, None, None]:
     """3-Tier hybrid chat stream:
     Tier 1: Zero-LLM instant reply (<5ms) for greetings, identity, schedule checks, reactions.
     Tier 2: Universal fast-chat lane (<0.6s, zero tools, num_ctx=512, num_predict=140).
     Tier 3: Full agentic pipeline with memory snapshot & tool execution.
     """
-    user_text = (user_text or "").strip()
-    if not user_text:
-        return
+    yield from (session or _default_session).stream_chat(user_text)
 
-    cfg = config.get_agent_config()
-    _history.append({"role": "user", "content": user_text})
-    memory.log_activity("chat", user_text[:120])
 
-    # Task-add phrases are created exactly once (by the Tier 1 block below), so
-    # skip the pre-extractor that would otherwise append a duplicate task.
-    if _is_task_add_message(user_text):
-        pass
-    else:
-        _auto_extract_chat_dates(user_text)
-        _auto_extract_actual_activities(user_text)
 
-    # ---- Tier 1: Zero-LLM instant reply (<5ms) ----
-    instant = try_tier1_instant_reply(user_text, cfg)
-    if instant is not None:
-        _history.append({"role": "assistant", "content": instant})
-        yield instant
-        return
+def nudge_triggers() -> list[str]:
+    """Local (LLM-free) eligibility checks for a daily nudge.
 
-    client = _get_client()
-    tier = classify_chat_tier(user_text, cfg)
-
-    # ---- Tier 2: Fast normal chat (tools=None, 2-line prompt, last 4 messages) ----
-    if tier == 2:
-        fast_model = _fast_model()
-        stream = client.chat(
-            model=fast_model,
-            messages=[
-                {"role": "system", "content": build_tier2_prompt(cfg, user_text=user_text)},
-                *_history[-4:],
-            ],
-            tools=None,
-            stream=True,
-            **_chat_kwargs(fast_model, tier=2),
+    Returns a list of trigger names that the LLM nudge engine can act on.
+    """
+    triggers: list[str] = []
+    # Overdue tasks: any task past its due date
+    from . import db
+    overdue = db.get_overdue_deadlines()
+    if overdue:
+        triggers.append("overdue")
+    # Plan adherence: daily plan exists with pending items and no completions lately
+    plan = memory.load_daily_plan(datetime.now().strftime("%Y-%m-%d"))
+    if plan and plan.get("plan"):
+        # Check if any pending tasks have no recent completion lately
+        # A simplifying assumption: if no task-complete log entry exists since
+        # the plan was created, treat it as "plan-idle".
+        # We approximate by checking if there's any task-complete in the last
+        # 60 minutes from the activity log.
+        import time as _time
+        cutoff = _time.time() - 60 * 60  # 60 minutes ago
+        logs = memory._read_json(memory.LOGS_FILE, {})
+        recent_entries = logs.get(_time.strftime("%Y-%m-%d"), [])
+        has_recent_complete = any(
+            isinstance(e, dict) and e.get("event") == "task-complete"
+            and e.get("ts", "0") >= cutoff
+            for e in recent_entries
         )
-        content_parts: list[str] = []
-        for chunk in stream:
-            text = (chunk.get("message") or {}).get("content") or ""
-            if text:
-                content_parts.append(text)
-                cleaned = _strip_think(text, strip_edges=False)
-                if cleaned:
-                    yield cleaned
-        _history.append({"role": "assistant", "content": "".join(content_parts)})
-        _maybe_auto_log_activity(user_text, [])
-        return
+        if plan and plan.get("plan") and not has_recent_complete:
+            triggers.append("plan-idle")
+    return triggers
 
-    # ---- Tier 3: Full agentic pipeline ----
-    while True:
-        stream = client.chat(
-            model=_model(),
-            messages=[{"role": "system", "content": build_system_prompt(cfg, user_text=user_text)},
-                      *_history[-30:]],
-            tools=tool_schemas(),
-            stream=True,
-            **_chat_kwargs(_model(), tier=3),
-        )
-        content_parts: list[str] = []
-        tool_calls: list[dict] = []
-        for chunk in stream:
-            message = chunk.get("message") or {}
-            text = message.get("content") or ""
-            if text:
-                content_parts.append(text)
-                cleaned = _strip_think(text, strip_edges=False)
-                if cleaned:
-                    yield cleaned
-            tool_calls.extend(message.get("tool_calls") or [])
 
-        if not tool_calls:
-            full = "".join(content_parts)
-            _history.append({"role": "assistant", "content": full})
-            _maybe_auto_log_activity(user_text, [])
-            # Run self-learning fact extraction asynchronously so streaming finishes instantly.
-            host_copy = _CURRENT["host"]
-            model_copy = _model()
-            reply_clean = _strip_think(full)
-
-            def _bg_extract() -> None:
-                facts = memory.extract_facts(user_text, reply_clean, host_copy, model_copy)
-                if facts:
-                    memory.log_activity("memory", f"learned {len(facts)} fact(s)")
-
-            threading.Thread(target=_bg_extract, daemon=True).start()
-            return
-
-        # ---- execute tools locally, feed results back, get the wrap-up ----
-        _history.append({"role": "assistant", "content": "".join(content_parts),
-                         "tool_calls": tool_calls})
-        called_names: list[str] = []
-        for tc in tool_calls:
-            fn = tc.get("function", {})
-            fn_name = fn.get("name", "")
-            called_names.append(fn_name)
-            result = dispatch_tool(fn_name, fn.get("arguments"))
-            tool_msg: dict = {"role": "tool", "content": str(result)}
-            if fn_name:
-                tool_msg["tool_name"] = fn_name
-            _history.append(tool_msg)
-
-        _maybe_auto_log_activity(user_text, called_names)
-
-        try:
-            res = client.chat(
-                model=_model(),
-                messages=[{"role": "system", "content": build_system_prompt(cfg, user_text=user_text)},
-                          *_history[-30:]],
-                **_chat_kwargs(_model()),
-            )
-            reply = _strip_think((res.get("message") or {}).get("content", ""))
-            _history.append({"role": "assistant",
-                             "content": (res.get("message") or {}).get("content", "")})
-            if reply:
-                yield "\n" + reply
-            memory.log_activity("tool", json.dumps(
-                [tc.get("function", {}).get("name") for tc in tool_calls],
-                ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001
-            yield f"\n(tools executed, but model follow-up failed: {exc})"
-        return
+def decide_nudge(reason: str) -> str | None:
+    """Return a nudge text for the given reason, or None if no nudge needed."""
+    if reason == "overdue":
+        overdue = db.get_overdue_deadlines()
+        if overdue:
+            title = overdue[0].get("title", "a task")
+            return f"You have an overdue task: {title}. Complete one soon!"
+    if reason == "plan-idle":
+        plan = memory.load_daily_plan(datetime.now().strftime("%Y-%m-%d"))
+        if plan and plan.get("plan"):
+            top_items = ", ".join(plan.get("items", [])[:2])
+            return f"Your plan for today includes {top_items}. Would you review them?"
+    return None
 
 
 def run_chat_sync(user_text: str) -> list[str]:

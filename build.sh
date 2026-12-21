@@ -22,6 +22,9 @@ rm -rf build dist
 "$PYTHON" -m PyInstaller --onefile --clean --name aethercli \
     --collect-all textual \
     --collect-all rich \
+    --add-data "aethercli/static:aethercli/static" \
+    --hidden-import gi \
+    --hidden-import gi.repository.WebKit2 \
     main.py
 
 if [ -f "dist/aethercli.exe" ]; then

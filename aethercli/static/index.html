@@ -1141,6 +1141,7 @@
       outline: none;
     }
     .onboard-form input:focus { border-color: var(--accent); }
+    .onboard-form .btn-skip { flex: 0 0 auto; padding: 10px 14px; }
   </style>
 </head>
 <body>
@@ -1154,6 +1155,7 @@
       <form class="onboard-form" id="name-onboard-form">
         <input id="name-onboard-input" placeholder="Enter your name (e.g. Imran)..." autocomplete="off" />
         <button class="send-btn" type="submit" style="padding:10px 16px;">Continue</button>
+        <button class="btn-skip" id="name-onboard-skip" type="button">Skip</button>
       </form>
     </div>
   </div>
@@ -1229,6 +1231,11 @@
             <span>📅</span>
             <span class="date-label" id="task-date-label"></span>
             <input type="date" id="task-date" />
+          </label>
+          <label class="date-btn-wrap" id="task-time-wrap" title="Pick target time">
+            <span>⏰</span>
+            <span class="date-label" id="task-time-label"></span>
+            <input type="time" id="task-time" />
           </label>
           <button class="btn-sm" type="submit">+</button>
         </form>
@@ -1367,6 +1374,23 @@
   </div>
 
   <script>
+    // Per-session bearer token injected by the local server in the page URL.
+    const AETHER_TOKEN = (() => {
+      try {
+        return new URLSearchParams(window.location.search).get("token") || "";
+      } catch (_) {
+        return "";
+      }
+    })();
+
+    function authFetch(input, init) {
+      const opts = Object.assign({}, init || {});
+      const headers = new Headers(opts.headers || {});
+      if (AETHER_TOKEN) headers.set("Authorization", "Bearer " + AETHER_TOKEN);
+      opts.headers = headers;
+      return fetch(input, opts);
+    }
+
     const messagesEl = document.getElementById("messages");
     const chatInput = document.getElementById("chat-input");
     const sendBtn = document.getElementById("send-btn");
@@ -1374,6 +1398,31 @@
     const shellEl = document.getElementById("shell");
     let busy = false;
     let renderedInitial = false;
+    const NAME_SKIP_STORAGE_KEY = "aether.nameOnboardingSkipped";
+
+    // Local calendar date (never UTC) so UTC+6 late-night/early-morning stays on the right day.
+    function localIsoDate(date = new Date()) {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, "0");
+      const d = String(date.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
+    function isNameOnboardingSkipped() {
+      if (window._namePromptDismissed) return true;
+      try {
+        return sessionStorage.getItem(NAME_SKIP_STORAGE_KEY) === "1";
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function rememberNameOnboardingSkip() {
+      window._namePromptDismissed = true;
+      try {
+        sessionStorage.setItem(NAME_SKIP_STORAGE_KEY, "1");
+      } catch (_) {}
+    }
 
     function escapeHtml(s) {
       return (s || "").replace(/[&<>"']/g, c => ({
@@ -1428,8 +1477,137 @@
       orbEl.classList.toggle("thinking", state);
     }
 
-    function renderState(state) {
+    function formatBdTime(isoDateStr) {
+  // Bangladesh Time is UTC+6
+  const bd = new Date(isoDateStr);
+  bd.setHours(bd.getHours() + 6);
+  const ifmt = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: true,
+    timeZone: 'Etc/GMT-6'
+  });
+  const parts = ifmt.formatToParts(bd);
+  const y = parts.find(p => p.type === 'year').value;
+  const m = parts.find(p => p.type === 'month').value;
+  const d = parts.find(p => p.type === 'day').value;
+  const h = parts.find(p => p.type === 'hour').value;
+  const mi = parts.find(p => p.type === 'minute').value;
+  const ampm = parts.find(p => p.type === 'ampm').value;
+  const dateStr = `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;
+  const timeStr = `${h.padStart(2,'0')}:${mi.padStart(2,'0')} ${ampm}`;
+  return { date: dateStr, time: timeStr };
+}
+
+// Bangladesh Time offset in hours (Asia/Dhaka = UTC+6)
+const BD_OFFSET_HOURS = 6;
+
+// Online-time sync state (laptop-off/on recovery support).
+let timeOffsetMs = 0;   // online_now_ms - Date.now()
+let timeOnline = false; // whether we successfully synced online
+
+// Fetch real current time in Bangladesh Time so that time spent with the
+// laptop powered off is automatically subtracted upon reopening.
+// Falls back silently to the local system clock when offline.
+async function syncOnlineTime() {
+  try {
+    const res = await fetch('https://worldtimeapi.org/api/timezone/Asia/Dhaka', {
+      mode: 'cors',
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) throw new Error('bad response');
+    const data = await res.json();
+    const nowMs = new Date(data.datetime).getTime();
+    timeOffsetMs = nowMs - Date.now();
+    timeOnline = true;
+  } catch (_) {
+    // No internet or fetch failed: fall back to local system clock.
+    timeOffsetMs = 0;
+    timeOnline = false;
+  }
+}
+
+// Current time including the online offset (0 when offline).
+function nowOffsetMs() {
+  return Date.now() + timeOffsetMs;
+}
+
+// Compute the absolute target timestamp (ms since epoch) in BD time from
+// due_date ("YYYY-MM-DD") and optional due_time ("HH:MM", 24-hour).
+// Defaults to 23:59:00+06:00 when no time is chosen.
+function computeTargetTsMs(dueDate, dueTime) {
+  const hhmm = dueTime || '23:59';
+  const iso = `${dueDate}T${hhmm}:00+06:00`;
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? null : d.getTime();
+}
+
+// Compute live remaining time for a task. Returns {status, left, overdue}.
+// status: 'overdue' | 'pending' | 'done' (caller filters done tasks out).
+function computeRemaining(task) {
+  if (!task.due_date) return null;
+  const targetMs = computeTargetTsMs(task.due_date, task.due_time || null);
+  if (targetMs === null) return null;
+  const remainingMs = targetMs - nowOffsetMs();
+  if (remainingMs <= 0) {
+    return { status: 'overdue', left: 'Overdue', targetMs };
+  }
+  const totalSec = Math.floor(remainingMs / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  let leftStr;
+  if (days > 0) {
+    leftStr = `${days}d ${hours}h ${mins}m left`;
+  } else if (hours > 0) {
+    leftStr = `${hours}h ${mins}m left`;
+  } else {
+    leftStr = `${mins}m left`;
+  }
+  return { status: 'pending', left: leftStr, targetMs };
+}
+
+// Render countdown text inside a task item's meta area.
+function renderTaskCountdown(el, task) {
+  const meta = el.querySelector('.task-meta');
+  if (!meta) return;
+  const cd = computeRemaining(task);
+  if (!cd) {
+    meta.innerHTML = '';
+    return;
+  }
+  const bdDueDate = task.due_date || '';
+  const bdDueTime = task.due_time || '23:59 PM';
+  if (cd.status === 'overdue') {
+    meta.innerHTML = `<span style="color:#f87171; font-size:11px;">Overdue</span>`;
+  } else {
+    meta.innerHTML = `<span style="color:var(--muted); font-size:11px;">${bdDueDate} · ${bdDueTime}</span><span style="color:var(--accent); font-size:11px; margin-left:8px;">${cd.left}</span>`;
+  }
+}
+
+// Refresh all visible task countdowns (called every second by the ticker).
+function refreshTaskCountdowns() {
+  const tasksEl = document.getElementById('task-list');
+  if (!tasksEl) return;
+  tasksEl.querySelectorAll('.task-item').forEach(el => {
+    const task = el.__taskData || {};
+    if (!task.due_date || task.status === 'completed') return;
+    renderTaskCountdown(el, task);
+  });
+}
+
+function renderState(state) {
       if (!state) return;
+      // Re-render task countdowns so they stay fresh.
+      // We only need to update the task list items; the workflow board
+      // rebuilds on date change anyway.
+      const tasksEl = document.getElementById("task-list");
+      if (tasksEl) {
+        tasksEl.querySelectorAll(".task-item").forEach(el => {
+          const task = el.__taskData || {};
+          if (!task.due_date) return;
+          renderTaskCountdown(el, task);
+        });
+      }
       const cfg = state.config || {};
       const mins = Number(cfg.checkin_minutes ?? 30);
 
@@ -1464,14 +1642,18 @@
         const done = t.status === "completed";
         const item = document.createElement("div");
         item.className = `task-item ${done ? "done" : ""}`;
+        // Store task data for countdown access
+        item.__taskData = t;
         item.innerHTML = `
           <button class="check-btn" type="button" title="Toggle">${done ? "✓" : ""}</button>
           <div class="task-text">
             ${escapeHtml(t.title)}
-            <span class="task-meta">${escapeHtml(t.due_date || "")} ${t.carry_over ? '<span class="carry-badge">⤴ carry-over</span>' : ""}</span>
+            <span class="task-meta" style="display:flex;align-items:center;gap:8px;"></span>
           </div>
           <button class="del-btn" type="button" title="Delete">×</button>
         `;
+        // Compute Bangladesh time countdown for this task
+        renderTaskCountdown(item, t);
         item.querySelector(".check-btn").onclick = () => postJson("/api/tasks/toggle", { id: t.id }).then(r => renderState(r.state));
         item.querySelector(".del-btn").onclick = () => postJson("/api/tasks/delete", { id: t.id }).then(r => renderState(r.state));
         taskList.appendChild(item);
@@ -1490,7 +1672,7 @@
         : "Aether · Personal Planner";
 
       const onboardModal = document.getElementById("name-onboard-modal");
-      if (onboardModal && !savedName && !window._namePromptDismissed) {
+      if (onboardModal && !savedName && !isNameOnboardingSkipped()) {
         document.getElementById("onboard-prompt-text").textContent =
           "Hey! I'm Aether — your local AI companion. What is your name?";
         onboardModal.hidden = false;
@@ -1547,7 +1729,7 @@
       renderSetupModal(state.setup_state);
       syncFocusPill(Number(state.focus_remaining_sec || 0));
       syncMiniMode(Boolean(state.mini_mode), state.mini_reminder || state.pending_checkin);
-      if (state.workflow) {
+      if (state.workflow && selectedWfDate === state.workflow.date) {
         currentWorkflowData = state.workflow;
         if (typeof wfOpen !== "undefined" && wfOpen) buildWorkflowNodes(state.workflow);
       }
@@ -1631,7 +1813,7 @@
         pill.hidden = false;
         pill.classList.add("ready");
         pill.textContent = `⚡ Fast model ready (${ps.model || "qwen2.5:1.5b"})`;
-        fetch("/api/state").then(r => r.json()).then(renderState).catch(() => {});
+        authFetch("/api/state").then(r => r.json()).then(renderState).catch(() => {});
         if (pullHideTimer) clearTimeout(pullHideTimer);
         pullHideTimer = setTimeout(() => { pill.hidden = true; }, 4500);
       } else if (!pill.classList.contains("ready")) {
@@ -1733,7 +1915,7 @@
     }
 
     async function postJson(url, body) {
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body || {})
@@ -1742,7 +1924,7 @@
     }
 
     async function loadInitial() {
-      const res = await fetch("/api/state");
+      const res = await authFetch("/api/state");
       const state = await res.json();
       renderState(state);
       chatInput.focus();
@@ -1864,7 +2046,7 @@
       requestAnimationFrame(stepFrame);
 
       try {
-        const res = await fetch("/api/chat", {
+        const res = await authFetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: msg })
@@ -1919,8 +2101,11 @@
 
     const chatPaneEl = document.querySelector(".chat-pane");
     const taskDateEl = document.getElementById("task-date");
+    const taskTimeEl = document.getElementById("task-time");
     const taskDateWrap = document.getElementById("task-date-wrap");
     const taskDateLabel = document.getElementById("task-date-label");
+    const taskTimeWrap = document.getElementById("task-time-wrap");
+    const taskTimeLabel = document.getElementById("task-time-label");
     const workflowBtn = document.getElementById("workflow-btn");
     let currentWorkflowData = null;
 
@@ -1932,20 +2117,50 @@
       });
     }
 
+    if (taskTimeEl) {
+      taskTimeEl.addEventListener("change", () => {
+        const val = taskTimeEl.value;
+        taskTimeWrap.classList.toggle("has-date", Boolean(val));
+        taskTimeLabel.textContent = val || "";
+      });
+    }
+
     document.getElementById("task-form").addEventListener("submit", async e => {
       e.preventDefault();
       const inp = document.getElementById("task-input");
       const title = inp.value.trim();
       if (!title) return;
       const dueDate = taskDateEl ? taskDateEl.value : "";
+      const dueTime = taskTimeEl ? taskTimeEl.value : "";
       inp.value = "";
       if (taskDateEl) {
         taskDateEl.value = "";
         taskDateWrap.classList.remove("has-date");
         taskDateLabel.textContent = "";
       }
-      const res = await postJson("/api/tasks", { title, due_date: dueDate || null });
+      if (taskTimeEl) {
+        taskTimeEl.value = "";
+        taskTimeWrap.classList.remove("has-date");
+        taskTimeLabel.textContent = "";
+      }
+      const res = await postJson("/api/tasks", { title, due_date: dueDate || null, due_time: dueTime || null });
       renderState(res.state);
+    });
+
+    // ----- Live countdown ticker + online time sync (laptop off/on recovery) -----
+    syncOnlineTime();
+    setInterval(() => {
+      refreshTaskCountdowns();
+    }, 1000);
+    // Re-sync online time every 5 minutes and whenever the tab/window regains
+    // focus (e.g., after laptop sleep) so the countdown catches up accurately.
+    setInterval(() => {
+      syncOnlineTime().then(refreshTaskCountdowns);
+    }, 5 * 60 * 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        syncOnlineTime().then(refreshTaskCountdowns);
+      }
     });
 
     // =========================================================================
@@ -1962,6 +2177,7 @@
     let wfRafId = null;
     let wfNodes = [];
     let wfEdges = [];
+    let wfViewport = { w: 720, h: 340 };
     let wfDragNode = null;
     let wfDragOffset = { x: 0, y: 0 };
     const wfParticles = Array.from({ length: 28 }, (_, i) => ({
@@ -1976,8 +2192,10 @@
     function buildWorkflowNodes(data) {
       currentWorkflowData = data || { what_to_do: [], what_i_did: [] };
       const rect = wfStage.getBoundingClientRect();
-      const w = Math.max(520, rect.width || 720);
-      const h = Math.max(290, rect.height || 340);
+      wfViewport.w = Math.max(1, rect.width || 720);
+      wfViewport.h = Math.max(1, rect.height || 340);
+      const w = Math.max(520, wfViewport.w);
+      const h = Math.max(290, wfViewport.h);
 
       wfNodesEl.innerHTML = "";
       wfPathsEl.innerHTML = "";
@@ -1993,7 +2211,7 @@
           const empty = document.createElement("div");
           empty.className = "wf-empty";
           empty.style.top = lane === "plan" ? "26%" : "74%";
-          const todayIso = new Date().toISOString().slice(0, 10);
+          const todayIso = localIsoDate();
           const isUpcoming = (currentWorkflowData.date || todayIso) >= todayIso;
           empty.textContent = lane === "plan"
             ? (isUpcoming ? "No planned tasks ahead" : "No planned tasks for this date")
@@ -2024,10 +2242,16 @@
             <button class="wf-node-del" data-nid="${escapeHtml(nodeId)}" type="button" title="Delete" aria-label="Delete">×</button>
             <div class="wf-node-inner" style="animation-delay:${idx * 65}ms">
               <div class="wf-node-title"><span>${icon}</span><span>${escapeHtml(item.label)}</span></div>
-              <div class="wf-node-meta"><span>${escapeHtml(item.time || "")}</span><span>${lane === "plan" ? (item.kind || "task") : (item.matched_plan ? "on-plan" : "detour")}</span></div>
+              <div class="wf-node-meta">
+  <span>${escapeHtml(item.time || item.at || "")}</span>
+  <span>${lane === "plan" ? (item.kind || "task") : (item.matched_plan ? "on-plan" : "detour")}</span>
+</div>
             </div>
           `;
           wfNodesEl.appendChild(el);
+          // Measure once at build time; the 60fps loop uses these cached dimensions.
+          const nodeWidth = el.offsetWidth || 152;
+          const nodeHeight = el.offsetHeight || 50;
 
           const nodeObj = {
             id: nodeId,
@@ -2040,8 +2264,8 @@
             x: homeX,
             y: homeY,
             phase: idx * 1.15 + (lane === "actual" ? 2.1 : 0.4),
-            w: 152,
-            h: 50,
+            w: nodeWidth,
+            h: nodeHeight,
             color: lane === "plan"
               ? (item.status === "completed" ? "#10b981" : "#38bdf8")
               : (item.matched_plan ? "#10b981" : "#f59e0b"),
@@ -2107,11 +2331,54 @@
           pulse.setAttribute("filter", "url(#wf-glow)");
           wfPulsesEl.appendChild(pulse);
 
-          wfEdges.push({ from, to, path, pulse, offset: i * 0.27 });
+          wfEdges.push({ from, to, path, pulse, offset: i * 0.27, len: 0 });
         }
       };
       connectChain(planNodes);
       connectChain(didNodes);
+      for (const e of wfEdges) {
+        e.path.setAttribute("d", workflowEdgePath(e));
+      }
+      cacheWorkflowEdgeLengths();
+    }
+
+    function workflowEdgePath(e) {
+      // Bezier geometry from cached node positions + build-time measured sizes (no live DOM reads).
+      const x1 = e.from.x + (e.from.w || 152);
+      const y1 = e.from.y + (e.from.h || 50) * 0.5;
+      const x2 = e.to.x;
+      const y2 = e.to.y + (e.to.h || 50) * 0.5;
+      const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
+      return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+
+    // getTotalLength() is expensive: refresh cached edge lengths only at build / drag-end / resize.
+    function cacheWorkflowEdgeLengths() {
+      for (const e of wfEdges) {
+        e.path.setAttribute("d", workflowEdgePath(e));
+        try {
+          const len = e.path.getTotalLength();
+          e.len = len > 1 ? len : 0;
+        } catch (_) {
+          const x1 = e.from.x + (e.from.w || 152);
+          const x2 = e.to.x;
+          const y1 = e.from.y + (e.from.h || 50) * 0.5;
+          const y2 = e.to.y + (e.to.h || 50) * 0.5;
+          e.len = Math.hypot(x2 - x1, y2 - y1);
+        }
+      }
+    }
+
+    function startWorkflowLoop() {
+      if (wfRafId || !wfOpen || document.hidden) return;
+      wfRafId = requestAnimationFrame(tickWorkflow);
+    }
+
+    function stopWorkflowLoop() {
+      if (wfRafId) {
+        cancelAnimationFrame(wfRafId);
+        wfRafId = null;
+      }
     }
 
     // ----- Workflow Board: right-click custom menu + node deletion -----
@@ -2149,7 +2416,7 @@
         const res = await postJson("/api/workflow/node/delete", { id: nodeId, date: dateStr || selectedWfDate });
         // Full re-render keeps the Workflow Board AND the sidebar (tasks/events/counts) in sync.
         if (res.state) renderState(res.state);
-        else if (res.workflow) buildWorkflowNodes(res.workflow);
+        else if (res.workflow) applyWorkflowForSelectedDate(res.workflow);
       } catch (_) {
         loadWorkflowForDate(selectedWfDate);
       }
@@ -2184,16 +2451,24 @@
       wfDragNode.x = wfDragNode.baseX;
       wfDragNode.y = wfDragNode.baseY;
     });
-    window.addEventListener("pointerup", () => { wfDragNode = null; });
+    window.addEventListener("pointerup", () => {
+      if (wfDragNode) {
+        // Node positions changed while dragging: refresh cached edge lengths once here,
+        // never inside the 60fps loop.
+        cacheWorkflowEdgeLengths();
+      }
+      wfDragNode = null;
+    });
 
     function tickWorkflow(ts) {
-      if (!wfOpen) {
-        wfRafId = null;
+      // Stop the 60fps loop entirely when closed or the tab is hidden.
+      if (!wfOpen || document.hidden) {
+        stopWorkflowLoop();
         return;
       }
-      const rect = wfStage.getBoundingClientRect();
-      const w = rect.width || 720;
-      const h = rect.height || 340;
+      // All geometry comes from build-time caches (wfViewport + node w/h + edge len).
+      const w = wfViewport.w;
+      const h = wfViewport.h;
       if (wfCanvas.width !== Math.floor(w) || wfCanvas.height !== Math.floor(h)) {
         wfCanvas.width = Math.floor(w);
         wfCanvas.height = Math.floor(h);
@@ -2221,50 +2496,64 @@
         n.el.style.transform = `translate3d(${n.x.toFixed(1)}px, ${n.y.toFixed(1)}px, 0)`;
       }
 
-      // Update smooth cubic Bezier curves + traveling light pulses
+      // Update smooth cubic Bezier curves + traveling light pulses.
+      // Cheap attribute writes only: node sizes are cached, pulse position is sampled
+      // analytically from the Bezier (no getPointAtLength / getTotalLength per frame).
       const dashOffset = -(ts * 0.025) % 26;
       for (const e of wfEdges) {
-        const x1 = e.from.x + (e.from.el.offsetWidth || e.from.w);
-        const y1 = e.from.y + (e.from.el.offsetHeight || e.from.h) * 0.5;
-        const x2 = e.to.x;
-        const y2 = e.to.y + (e.to.el.offsetHeight || e.to.h) * 0.5;
-        const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
-        const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-        e.path.setAttribute("d", d);
+        e.path.setAttribute("d", workflowEdgePath(e));
         e.path.setAttribute("stroke-dashoffset", dashOffset.toFixed(1));
-
-        try {
-          const len = e.path.getTotalLength();
-          if (len > 1) {
-            const prog = ((ts * 0.00045) + e.offset) % 1;
-            const pt = e.path.getPointAtLength(prog * len);
-            e.pulse.setAttribute("cx", pt.x.toFixed(1));
-            e.pulse.setAttribute("cy", pt.y.toFixed(1));
-          }
-        } catch (_) {}
+        if (e.len > 1) {
+          const t = ((ts * 0.00045) + e.offset) % 1;
+          const mt = 1 - t;
+          const x1 = e.from.x + (e.from.w || 152);
+          const y1 = e.from.y + (e.from.h || 50) * 0.5;
+          const x2 = e.to.x;
+          const y2 = e.to.y + (e.to.h || 50) * 0.5;
+          const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
+          const cx1 = x1 + dx;
+          const cy1 = y1;
+          const cx2 = x2 - dx;
+          const cy2 = y2;
+          const px = mt * mt * mt * x1 + 3 * mt * mt * t * cx1 + 3 * mt * t * t * cx2 + t * t * t * x2;
+          const py = mt * mt * mt * y1 + 3 * mt * mt * t * cy1 + 3 * mt * t * t * cy2 + t * t * t * y2;
+          e.pulse.setAttribute("cx", px.toFixed(1));
+          e.pulse.setAttribute("cy", py.toFixed(1));
+        }
       }
 
       wfRafId = requestAnimationFrame(tickWorkflow);
     }
 
     const wfDateInput = document.getElementById("wf-date-input");
-    let selectedWfDate = new Date().toISOString().slice(0, 10);
+    let selectedWfDate = localIsoDate();
     if (wfDateInput) wfDateInput.value = selectedWfDate;
 
     function shiftIsoDate(iso, deltaDays) {
-      const d = new Date(`${iso}T12:00:00`);
+      const parts = String(iso).split("-").map(Number);
+      // Local calendar construction (new Date(y, m, d) is local, never UTC).
+      const d = new Date(parts[0] || 1970, (parts[1] || 1) - 1, parts[2] || 1);
       d.setDate(d.getDate() + deltaDays);
-      return d.toISOString().slice(0, 10);
+      return localIsoDate(d);
+    }
+
+    // Only rebuild the board when the data matches the date the user is actually viewing,
+    // so stale responses / midnight rollovers never overwrite an old-date view.
+    function applyWorkflowForSelectedDate(data) {
+      if (!data || data.date !== selectedWfDate) return false;
+      currentWorkflowData = data;
+      buildWorkflowNodes(data);
+      return true;
     }
 
     function loadWorkflowForDate(dateStr) {
-      selectedWfDate = dateStr || new Date().toISOString().slice(0, 10);
+      const requestedDate = dateStr || localIsoDate();
+      selectedWfDate = requestedDate;
       if (wfDateInput) wfDateInput.value = selectedWfDate;
-      fetch(`/api/workflow?date=${encodeURIComponent(selectedWfDate)}`)
+      authFetch(`/api/workflow?date=${encodeURIComponent(selectedWfDate)}`)
         .then(r => r.json())
         .then(data => {
-          buildWorkflowNodes(data);
-          if (!wfRafId && wfOpen) wfRafId = requestAnimationFrame(tickWorkflow);
+          if (applyWorkflowForSelectedDate(data)) startWorkflowLoop();
         })
         .catch(() => {});
     }
@@ -2274,10 +2563,10 @@
       chatPaneEl.classList.toggle("workflow-mode", open);
       workflowBtn.classList.toggle("active", open);
       if (open) {
+        startWorkflowLoop();
         loadWorkflowForDate(selectedWfDate);
-      } else if (wfRafId) {
-        cancelAnimationFrame(wfRafId);
-        wfRafId = null;
+      } else {
+        stopWorkflowLoop();
       }
     }
 
@@ -2293,7 +2582,9 @@
 
     workflowBtn.addEventListener("click", () => setWorkflowOpen(!wfOpen));
     window.addEventListener("resize", () => {
-      if (wfOpen && currentWorkflowData) buildWorkflowNodes(currentWorkflowData);
+      // Rebuild only when the cached board matches the date being viewed (guard against
+      // a stale midnight-rollover payload overwriting an intentionally old date).
+      if (wfOpen && currentWorkflowData && currentWorkflowData.date === selectedWfDate) buildWorkflowNodes(currentWorkflowData);
     });
 
     document.getElementById("wf-act-form").addEventListener("submit", async e => {
@@ -2303,7 +2594,7 @@
       if (!label) return;
       inp.value = "";
       const res = await postJson("/api/workflow/activity", { label });
-      if (res.workflow) buildWorkflowNodes(res.workflow);
+      if (res.workflow) applyWorkflowForSelectedDate(res.workflow);
     });
 
     document.getElementById("wf-compare-btn").addEventListener("click", async () => {
@@ -2313,7 +2604,7 @@
       box.innerHTML = "Analyzing your planned vs actual workflow…";
       try {
         const res = await postJson("/api/workflow/compare", { date: selectedWfDate });
-        if (res.workflow) buildWorkflowNodes(res.workflow);
+        if (res.workflow) applyWorkflowForSelectedDate(res.workflow);
         box.innerHTML = renderMarkdown(res.insight || "No insight available.");
       } catch (err) {
         box.textContent = `Compare failed: ${err}`;
@@ -2393,9 +2684,16 @@
       const name = inp.value.trim();
       if (!name) return;
       window._namePromptDismissed = true;
+      try { sessionStorage.removeItem(NAME_SKIP_STORAGE_KEY); } catch (_) {}
       document.getElementById("name-onboard-modal").hidden = true;
       const res = await postJson("/api/profile/name", { name });
       if (res.state) renderState(res.state);
+      chatInput.focus();
+    });
+
+    document.getElementById("name-onboard-skip").addEventListener("click", () => {
+      rememberNameOnboardingSkip();
+      document.getElementById("name-onboard-modal").hidden = true;
       chatInput.focus();
     });
 
@@ -2432,18 +2730,50 @@
       } catch (_) { btn.textContent = "Copy failed"; }
     });
 
-    // Heartbeat delivers daemon check-ins, mini-mode state, 24h rollover, tray timer & pull progress
+    // Heartbeat delivers daemon check-ins, mini-mode state, 24h rollover, tray timer & pull progress.
+    // Poll every 1.5s while events/focus/downloads are active, then back off to 6s once idle.
+    // Transient failures double the delay up to 30s so offline Ollama never spins the UI.
+    const HEARTBEAT_ACTIVE_MS = 1500;
+    const HEARTBEAT_IDLE_MS = 6000;
+    const HEARTBEAT_MAX_MS = 30000;
+    const HEARTBEAT_IDLE_TICKS = 4;
     let lastTimerMins = null;
-    let lastKnownDate = new Date().toISOString().slice(0, 10);
-    setInterval(async () => {
+    let lastKnownDate = localIsoDate();
+    let heartbeatDelayMs = HEARTBEAT_ACTIVE_MS;
+    let heartbeatIdleTicks = 0;
+    let heartbeatTimer = null;
+    let heartbeatBusy = false;
+
+    function scheduleHeartbeat() {
+      if (heartbeatTimer) clearTimeout(heartbeatTimer);
+      const hiddenMultiplier = document.hidden ? 2 : 1;
+      const delay = Math.min(HEARTBEAT_MAX_MS * 2, heartbeatDelayMs * hiddenMultiplier);
+      heartbeatTimer = setTimeout(heartbeatTick, delay);
+    }
+
+    async function heartbeatTick() {
+      if (heartbeatBusy) return;
+      heartbeatTimer = null;
+      heartbeatBusy = true;
+      let succeeded = false;
+      let tickBusy = false;
       try {
         const res = await postJson("/api/heartbeat", {});
-        if (res.current_date && res.current_date !== lastKnownDate) {
+        succeeded = true;
+        const dateChanged = Boolean(res.current_date && res.current_date !== lastKnownDate);
+        if (dateChanged) {
+          tickBusy = true;
+          // Advance the board only when the user was viewing the day we just left
+          // (normal midnight rollover). If they intentionally browsed an older date,
+          // keep it — the renderState guard below protects the board too.
+          const wasViewingToday = selectedWfDate === lastKnownDate;
           lastKnownDate = res.current_date;
-          selectedWfDate = res.current_date;
-          if (wfDateInput) wfDateInput.value = res.current_date;
-          fetch("/api/state").then(r => r.json()).then(renderState).catch(() => {});
-          if (wfOpen) loadWorkflowForDate(res.current_date);
+          if (wasViewingToday) {
+            selectedWfDate = res.current_date;
+            if (wfDateInput) wfDateInput.value = res.current_date;
+            if (wfOpen) loadWorkflowForDate(res.current_date);
+          }
+          authFetch("/api/state").then(r => r.json()).then(renderState).catch(() => {});
         }
         if (res.pending_checkin) appendBubble("assistant", res.pending_checkin);
         if (typeof res.mini_mode === "boolean") {
@@ -2460,9 +2790,50 @@
             btn.classList.toggle("active", Number(btn.dataset.mins) === res.checkin_minutes);
           });
         }
-      } catch (_) {}
-    }, 1500);
+        tickBusy = tickBusy
+          || Boolean(res.pending_checkin)
+          || (typeof res.focus_remaining_sec === "number" && res.focus_remaining_sec > 0)
+          || Boolean(res.pull_status && res.pull_status.active)
+          || Boolean(res.setup_state && res.setup_state.active);
+      } catch (_) {
+        // Ignore transient errors; backoff below slows retries.
+      } finally {
+        heartbeatBusy = false;
+        if (succeeded) {
+          if (tickBusy) {
+            heartbeatIdleTicks = 0;
+            heartbeatDelayMs = HEARTBEAT_ACTIVE_MS;
+          } else {
+            heartbeatIdleTicks += 1;
+            heartbeatDelayMs = heartbeatIdleTicks >= HEARTBEAT_IDLE_TICKS
+              ? HEARTBEAT_IDLE_MS
+              : HEARTBEAT_ACTIVE_MS;
+          }
+        } else {
+          heartbeatIdleTicks = 0;
+          heartbeatDelayMs = Math.min(HEARTBEAT_MAX_MS, heartbeatDelayMs * 2);
+        }
+        scheduleHeartbeat();
+      }
+    }
 
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        // Pause the 60fps workflow animation while the tab is hidden.
+        stopWorkflowLoop();
+        return;
+      }
+      if (wfOpen) startWorkflowLoop();
+      if (heartbeatTimer) {
+        clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      heartbeatIdleTicks = 0;
+      heartbeatDelayMs = HEARTBEAT_ACTIVE_MS;
+      heartbeatTick();
+    });
+
+    scheduleHeartbeat();
     loadInitial();
   </script>
 </body>

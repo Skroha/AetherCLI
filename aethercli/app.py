@@ -12,18 +12,28 @@ from __future__ import annotations
 
 import platform
 import threading
+from typing import ClassVar
 
+from ollama import Client
 from textual import on
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
-from textual.widgets import (Button, DataTable, Footer, Input, Label,
-                             ListView, ListItem, Markdown, RadioSet,
-                             RadioButton, Static)
 from textual.widget import Widget
-
-from ollama import Client
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    Markdown,
+    RadioButton,
+    RadioSet,
+    Static,
+)
 
 from . import agent, config, memory, os_tools
 
@@ -68,7 +78,7 @@ class TaskWidget(Widget):
     .task-hint { margin-top: 1; }
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("space", "toggle_selected", "Toggle"),
         ("delete", "delete_selected", "Delete"),
     ]
@@ -95,9 +105,13 @@ class TaskWidget(Widget):
         today = memory.load_profile().get("last_rollover_date", "")
         for task in self._rows:
             mark = "✓" if task.get("status") == "completed" else " "
-            due = task.get("due_date", "-")
+            due_date = task.get("due_date", "-")
+            due_time = task.get("due_time", "")
+            due = due_date
+            if due_time:
+                due = f"{due} · {due_time}"
             carry = ("  ⤴ carry" if (task.get("status") == "pending"
-                                     and due and due <= today and today) else "")
+                                     and due_date and due_date <= today and today) else "")
             self._table.add_row(mark, task.get("id", ""),
                                 task.get("title", ""), due + carry)
 
@@ -152,8 +166,10 @@ class MemoryWidget(Widget):
         prefs = profile.get("preferences", [])
         events = memory.upcoming_events(limit=2)
         lines = [
-            f"[bold]Name:[/bold] {cfg.get('user_name') or profile.get('name') or '—'}"
-            f"   [dim]Lang: {cfg.get('language', config.DEFAULT_LANGUAGE)}[/dim]",
+            (
+                f"[bold]Name:[/bold] {cfg.get('user_name') or profile.get('name') or '—'}"
+                f"   [dim]Lang: {cfg.get('language', config.DEFAULT_LANGUAGE)}[/dim]"
+            ),
             f"[bold]Facts ({len(facts)}):[/bold] "
             + ("; ".join(facts[-3:]) if facts else "[dim]none yet — just tell me things[/dim]"),
         ]
@@ -429,7 +445,7 @@ class ChatPane(Widget):
 class OnboardingScreen(ModalScreen):
     """First-run wizard: detect Ollama, pick model, name, language style."""
 
-    BINDINGS = [("escape", "abort", "Cancel")]
+    BINDINGS: ClassVar[list[tuple[str, str, str]]] = [("escape", "abort", "Cancel")]
 
     DEFAULT_CSS = """
     OnboardingScreen { align: center middle; }
@@ -530,7 +546,7 @@ class OnboardingScreen(ModalScreen):
 class ModelModal(ModalScreen):
     """Ctrl+M — switch the active Ollama model."""
 
-    BINDINGS = [("escape", "dismiss", "Cancel")]
+    BINDINGS: ClassVar[list[tuple[str, str, str]]] = [("escape", "dismiss", "Cancel")]
 
     DEFAULT_CSS = """
     ModelModal { align: center middle; }
@@ -595,7 +611,7 @@ class ModelModal(ModalScreen):
 # Workspace screen
 # ===========================================================================
 class WorkspaceScreen(Screen):
-    BINDINGS = [
+    BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("ctrl+q", "quit", "Quit"),
         ("ctrl+t", "toggle_autostart", "Autostart"),
         ("ctrl+m", "switch_model", "Model"),
