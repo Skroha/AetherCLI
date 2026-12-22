@@ -20,7 +20,7 @@ from typing import Any
 
 from ollama import Client
 
-from . import config, memory, os_tools
+from . import config, db, memory, os_tools
 
 # Complete think blocks in either angle-tag or [think]...[/think] form.
 _THINK_BLOCK_RE = re.compile(
@@ -897,9 +897,19 @@ _TASK_ADD_DATE_TOKENS = ("kal", "tomorrow", "aj", "today", "ajke", "porshu", "ka
 _TASK_ADD_BARE = frozenset(("exam", "exams", "assignment", "quiz", "lab", "class"))
 # Trigger/filler words stripped from a task title (word-boundary, case-insensitive).
 _TASK_FILLER_RE = re.compile(
-    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|ajke|ajker|porshu|poroshu|kalker|agomokal|e|te|please|pls|a|an|ache|ase|hobe|hbe|dite|korbo|korte|hoy|hoye|hoyeche|lagbe|dibo|dile)\b"
+    r"\b(?:new|notun|task|add|koro|kore|dao|deu|amar|kal|tomorrow|aj|today|ajke|ajker|porshu|poroshu|kalker|agomokal|e|te|please|pls|a|an|ache|ase|hobe|hbe|dite|korbo|korte|hoy|hoye|hoyeche|lagbe|dibo|dile|ai)\b"
 )
 _TASK_DATE_EXPR_RE = re.compile(r"\b(?:\d{1,2}\s+tarikh|\d{4}-\d{2}-\d{2})\b")
+# Banglish time-of-day tokens: sokal/bikal/rat → AM/PM with optional N+ta/tai.
+_BANGLESH_TIME_RE = re.compile(
+    r"\b(sokal|dupur|bikal|sondha|rat)\s+(\d{1,2}(?::\d{2})?)\s*(?:ta|tai)\b",
+    re.IGNORECASE,
+)
+# "1 tai" / "2 ta" (no sokal prefix) -> assume default AM hours or 24h inference.
+_BANGLESH_SHORT_TIME_RE = re.compile(
+    r"\b(\d{1,2}(?::\d{2})?)\s*(?:ta|tai)\b",
+    re.IGNORECASE,
+)
 
 # Casual/leisure domains: NEVER receive motivational encouragement.
 # Study/exam/productive work is everything else — motivate those only.
@@ -914,6 +924,69 @@ _STUDY_KWS = frozenset((
     "exam", "exams", "quiz", "lab", "class", "coding", "code",
     "project", "task", "homework",
 ))
+
+
+def _parse_banglish_time(text: str) -> str:
+    """Extract HH:MM from Banglish/English time phrases; return '' when absent.
+
+    Handles: 'sokal 1 tai' -> 01:00, 'dupur 1 ta' -> 13:00,
+    'bikal/sondha/rat N ta' -> PM, '1 tai' -> 01:00,
+    '9 pm' / '9:30 am' / 'at 5' style English.
+    """
+    s = (text or "").strip().lower()
+    if not s:
+        return ""
+
+    def _fmt(num: int, minute: int) -> str:
+        return f"{num:02d}:{minute:02d}"
+
+    def _split(num: str) -> tuple[int, int]:
+        if ":" in num:
+            hh, mm = num.split(":", 1)
+            return int(hh), int(mm)
+        return int(num), 0
+
+    m = _BANGLESH_TIME_RE.search(s)
+    if m:
+        part, num = m.group(1).lower(), m.group(2)
+        hour, minute = _split(num)
+        if part in ("dupur", "bikal", "sondha", "rat"):
+            if hour < 12:
+                hour += 12
+        if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+            return ""
+        return _fmt(hour, minute)
+
+    m = _BANGLESH_SHORT_TIME_RE.search(s)
+    if m:
+        hour, minute = _split(m.group(1))
+        if not 1 <= hour <= 12:
+            return ""
+        return _fmt(hour, minute)
+
+    # English: "9 pm", "9:30 am", "5pm", "at 9"
+    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", s)
+    if m:
+        hour, minute, half = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+        if not 1 <= hour <= 12:
+            return ""
+        if half == "pm" and hour < 12:
+            hour += 12
+        elif half == "am" and hour == 12:
+            hour = 0
+        return _fmt(hour, minute)
+
+    return ""
+
+
+def _strip_time_words(title_src: str) -> str:
+    """Remove time-of-day/filler tokens ('sokal', '1 tai', etc.) from a title."""
+    out = _BANGLESH_TIME_RE.sub(" ", title_src or "")
+    out = _BANGLESH_SHORT_TIME_RE.sub(" ", out)
+    out = re.sub(r"\b(sokal|dupur|bikal|sondha|rat|bhor)\b", " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(\d{1,2})(?::\d{2})?\s*(am|pm)\b", " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
 
 
 def _is_leisure_task(title: str) -> bool:
@@ -1308,6 +1381,109 @@ def _try_set_user_name_from_chat(user_text: str, cfg: dict | None = None) -> str
     return f"Nice to meet you, {saved}! I've saved your name. How can I help today?"
 
 
+# --- Slot-filling state machine -------------------------------------------------
+# A pending task frame used when a task-add phrase lacks the exam/task name or a
+# time: { "title": str|None, "category": str|None, "due_date": str|None, "due_time": str|None }
+_SLOT_FILL_TTL_SEC = 240.0
+
+
+def _arm_slot_filling(sess: ChatSession, frame: dict) -> None:
+    with sess._lock:
+        sess.state["pending_state"] = "slot_filling"
+        sess.state["pending_state_at"] = time.monotonic()
+        sess.state["slot_frame"] = frame
+
+
+def _clear_slot_filling(sess: ChatSession) -> None:
+    with sess._lock:
+        sess.state["pending_state"] = None
+        sess.state["pending_state_at"] = 0.0
+        sess.state["slot_frame"] = None
+
+
+def _strip_task_fillers(text: str) -> str:
+    """Strip all trigger/filler words (word-boundary, case-insensitive)."""
+    out = _TASK_FILLER_RE.sub(" ", text or "")
+    out = _strip_time_words(out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def _fill_title(text: str) -> str:
+    """Build a clean, capitalized task title from raw user text."""
+    kept = _strip_task_fillers(text)
+    kept = _TASK_DATE_EXPR_RE.sub(" ", kept)
+    kept = re.sub(r"\s+", " ", kept).strip()
+    if not kept:
+        return ""
+    return " ".join(w.capitalize() for w in kept.split())
+
+
+def _missing_slots(frame: dict) -> list[str]:
+    missing = []
+    title = frame.get("title") or ""
+    if not title.strip():
+        missing.append("title")
+    if not frame.get("due_date"):
+        missing.append("due_date")
+    if not frame.get("due_time"):
+        missing.append("due_time")
+    return missing
+
+
+def _consume_slot_filling(raw: str, sess: ChatSession) -> str | None:
+    """Handle a turn while pending_state == 'slot_filling'.
+
+    Fills missing slots from the reply, saves the clean task once complete,
+    otherwise asks for only the remaining missing fields.
+    """
+    frame = sess.state.get("slot_frame") or {}
+    today = datetime.now().strftime("%Y-%m-%d")
+    norm = re.sub(r"[?!.,।~]+", " ", raw.lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+
+    if not frame.get("title"):
+        title = _fill_title(raw)
+        if title:
+            frame["title"] = title
+    if not frame.get("due_date"):
+        date = memory.resolve_relative_date(raw) or today
+        frame["due_date"] = date
+    if not frame.get("due_time"):
+        due_time = _parse_banglish_time(raw)
+        if due_time:
+            frame["due_time"] = due_time
+
+    missing = _missing_slots(frame)
+    if missing:
+        _arm_slot_filling(sess, frame)
+        due_display = frame.get("due_date") or today
+        if "title" in missing and "due_time" in missing:
+            return f"Got it — {due_display}. Which exam is it, and what time?"
+        if "title" in missing:
+            return f"Got it — {due_display}. What is the exam name?"
+        if "due_time" in missing:
+            return f"Got it — '{frame['title']}' on {due_display}. What time?"
+        if "due_date" in missing:
+            return f"Got it — '{frame['title']}' at {frame.get('due_time')}. What date?"
+        return f"Got it — {due_display}. Could you confirm the exam name and time?"
+
+    # All slots complete — save and confirm.
+    _clear_slot_filling(sess)
+    task = memory.add_task(
+        frame["title"], due_date=frame["due_date"], due_time=frame.get("due_time")
+    )
+    parts = [f"Added '{task['title']}' for {task['due_date']}"]
+    if task.get("due_time"):
+        parts.append(task["due_time"])
+    parts.append(". Task saved.")
+    return " ".join(parts)
+
+
+def _is_ampm(raw: str) -> bool:
+    return bool(re.search(r"\b\d{1,2}(?::\d{2})?\s*(am|pm)\b", raw.lower()))
+
+
 def try_tier1_instant_reply(
     user_text: str,
     cfg: dict | None = None,
@@ -1315,6 +1491,11 @@ def try_tier1_instant_reply(
 ) -> str | None:
     """Return an instant (<5ms) reply for name capture, greetings, identity, schedule, or reactions."""
     sess = session or _default_session
+
+    # --- Slot-filling FSM re-entry: if we're waiting for missing task fields ---
+    if sess.state.get("pending_state") == "slot_filling":
+        return _consume_slot_filling(user_text, sess)
+
     raw = (user_text or "").strip()
     if not raw or raw.startswith(("/", "+")):
         return None
@@ -1355,44 +1536,49 @@ def try_tier1_instant_reply(
         return None
 
     if _has_task_trig or (_has_date_tok and _has_bare_trig):
-        try:
-            # Strip all trigger/filler words (word-boundary, case-insensitive).
-            title_src = _TASK_FILLER_RE.sub(" ", norm)
-            # Strip date expressions like "21 tarikh" and "2026-12-21".
-            title_src = _TASK_DATE_EXPR_RE.sub(" ", title_src)
-            title_src = re.sub(r"\s+", " ", title_src).strip()
-            # Capitalize neatly so "exam" -> "Exam", "khela football" -> "Khela Football".
-            title_src = " ".join(w.capitalize() for w in title_src.split())
-            if not title_src:
-                return "Please name the task. Example: 'add task kal exam'."
-            due_date = memory.resolve_relative_date(raw) or datetime.now().strftime("%Y-%m-%d")
-            # Deduplicate: same normalized title + same due date -> no second copy.
-            norm_title = title_src.strip().lower()
-            existing = [
-                t for t in memory.load_tasks()
-                if t.get("title", "").strip().lower() == norm_title and t.get("due_date") == due_date
-            ]
-            if existing:
-                return f"Task '{title_src}' for {due_date} already exists."
-            task = memory.add_task(title_src, due_date=due_date)
-            # Arm the follow-up: ask what the user is doing right now.
-            with sess._lock:
-                sess.state["pending_state"] = "awaiting_current_activity"
-                sess.state["pending_state_at"] = time.monotonic()
-                sess.state["last_task"] = task
-            # Motivation is reserved for study/exam/productive work only.
-            if _is_leisure_task(title_src):
-                return f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
-            if _is_study_task(title_src):
-                return (
-                    f"Added '{task['title']}' for {task['due_date']}. "
-                    "What's your plan for it, and what are you doing right now?"
-                )
+        title_src = _TASK_FILLER_RE.sub(" ", norm)
+        title_src = _TASK_DATE_EXPR_RE.sub(" ", title_src)
+
+        # --- NEW: Extract and strip Banglish time-of-day (e.g. "sokal 1 tai" -> HH:MM) ---
+        due_time = _parse_banglish_time(raw)
+        # Strip any parsed time tokens from the title so they don't appear in the task name.
+        title_src = _strip_time_words(title_src)
+
+        title_src = re.sub(r"\s+", " ", title_src).strip()
+        # Capitalize neatly so "exam" -> "Exam", "khela football" -> "Khela Football".
+        title_src = " ".join(w.capitalize() for w in title_src.split())
+
+        today_str = memory.resolve_relative_date(raw) or datetime.now().strftime("%Y-%m-%d")
+
+        # --- SLOT-FILLING FSM ---
+        # Enter slot-filling only when the title or time is genuinely missing/generic.
+        title_is_generic = not title_src.strip() or title_src.strip().lower() in ("exam", "exams", "task", "tasks")
+        if title_is_generic or not due_time:
+            frame = {}
+            frame["title"] = title_src.strip() if title_src.strip() else None
+            frame["due_date"] = today_str
+            frame["due_time"] = due_time
+            _arm_slot_filling(session or _default_session, frame)
+            return _consume_slot_filling(user_text, session or _default_session)
+
+        # Title and time are both present — save directly.
+        task = memory.add_task(title_src, due_date=today_str, due_time=due_time)
+        # Arm the follow-up: ask what the user is doing right now.
+        with sess._lock:
+            sess.state["pending_state"] = "awaiting_current_activity"
+            sess.state["pending_state_at"] = time.monotonic()
+            sess.state["last_task"] = task
+        # Motivation is reserved for study/exam/productive work only.
+        if _is_leisure_task(title_src):
+            return f"Added '{task['title']}' for {task['due_date']} {task.get('due_time', '')}. What are you doing right now?"
+        if _is_study_task(title_src):
             return (
-                f"Added '{task['title']}' for {task['due_date']}. What are you doing right now?"
+                f"Added '{task['title']}' for {task['due_date']} {task.get('due_time', '')}. "
+                "What's your plan for it, and what are you doing right now?"
             )
-        except Exception:  # noqa: BLE001
-            return f"Task saved (due {memory.resolve_relative_date(raw) or 'today'}). What are you doing right now?"
+        return (
+            f"Added '{task['title']}' for {task['due_date']} {task.get('due_time', '')}. What are you doing right now?"
+        )
 
     name = _resolve_user_name(cfg) or "Friend"
 

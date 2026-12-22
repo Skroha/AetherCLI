@@ -2207,7 +2207,25 @@ function renderState(state) {
       const didItems = currentWorkflowData.what_i_did || [];
 
       const placeLane = (items, lane, yRatio) => {
-        if (!items.length) {
+        // Filter out items with empty/blank labels to avoid zero-width overlap.
+        const validItems = items.filter(
+          (it) => it && it.label && it.label.trim().length > 0
+        );
+        if (!validItems.length) {
+          const empty = document.createElement("div");
+          empty.className = "wf-empty";
+          empty.style.top = lane === "plan" ? "26%" : "74%";
+          const todayIso = localIsoDate();
+          const isUpcoming = (currentWorkflowData.date || todayIso) >= todayIso;
+          empty.textContent = lane === "plan"
+            ? (isUpcoming ? "No planned tasks ahead" : "No planned tasks for this date")
+            : "No logged activities for this date";
+          wfNodesEl.appendChild(empty);
+          return [];
+        }
+        // If after filtering nothing valid remains, show the "none" empty state
+        // instead of rendering zero-width nodes.
+        if (!validItems.length) {
           const empty = document.createElement("div");
           empty.className = "wf-empty";
           empty.style.top = lane === "plan" ? "26%" : "74%";
@@ -2221,11 +2239,11 @@ function renderState(state) {
         }
         const padX = 28;
         const usableW = Math.max(200, w - padX * 2 - 155);
-        const stepX = items.length > 1 ? usableW / (items.length - 1) : 0;
+        const stepX = validItems.length > 1 ? usableW / (validItems.length - 1) : 0;
         const laneNodes = [];
 
-        items.forEach((item, idx) => {
-          const homeX = items.length === 1 ? (w - 155) * 0.35 : padX + idx * stepX;
+        validItems.forEach((item, idx) => {
+          const homeX = validItems.length === 1 ? (w - 155) * 0.35 : padX + idx * stepX;
           const homeY = h * yRatio;
           const el = document.createElement("div");
           let cls = `wf-node ${lane}`;
@@ -2238,10 +2256,12 @@ function renderState(state) {
           }
           el.className = cls;
           const nodeId = item.id || `${lane}-${idx}`;
+          // Ensure label text always has at least a minimal display value.
+          const labelText = item.label.trim() || "—";
           el.innerHTML = `
             <button class="wf-node-del" data-nid="${escapeHtml(nodeId)}" type="button" title="Delete" aria-label="Delete">×</button>
             <div class="wf-node-inner" style="animation-delay:${idx * 65}ms">
-              <div class="wf-node-title"><span>${icon}</span><span>${escapeHtml(item.label)}</span></div>
+              <div class="wf-node-title"><span>${icon}</span><span>${escapeHtml(labelText)}</span></div>
               <div class="wf-node-meta">
   <span>${escapeHtml(item.time || item.at || "")}</span>
   <span>${lane === "plan" ? (item.kind || "task") : (item.matched_plan ? "on-plan" : "detour")}</span>
@@ -2254,10 +2274,6 @@ function renderState(state) {
           const nodeHeight = el.offsetHeight || 50;
 
           const nodeObj = {
-            id: nodeId,
-            lane,
-            el,
-            homeX,
             homeY,
             baseX: homeX,
             baseY: homeY,

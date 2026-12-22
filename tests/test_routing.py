@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -79,19 +79,27 @@ def test_strip_think_keeps_only_final_answer(isolated_home):
 
 def test_add_task_then_what_are_my_tasks_lists_task(isolated_home):
     cfg = config.get_agent_config()
-    before = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-
+    # "amar kal exam add koro" — exam name is generic ("Exam"), time missing,
+    # so FSM asks for time.
     add_reply = agent.try_tier1_instant_reply("amar kal exam add koro", cfg)
-    after = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     assert add_reply is not None
-    assert "Added 'Exam'" in add_reply
+    # Slot-filling asks for the time (title already resolved to "Exam").
+    assert "What time?" in add_reply or "What time" in add_reply
+    tasks = memory.load_tasks()
+    assert len(tasks) == 0
+
+    # Now the user replies with the time.
+    add_reply2 = agent.try_tier1_instant_reply("sokal 1 tai", cfg)
+    assert add_reply2 is not None
+    assert "Added" in add_reply2
     tasks = memory.load_tasks()
     assert [task["title"] for task in tasks] == ["Exam"]
-    assert tasks[0]["due_date"] in {before, after}
+    assert tasks[0]["due_date"] == "2026-12-23"  # tomorrow from 2026-12-22
+    assert tasks[0]["due_time"] == "01:00"       # sokal 1 tai -> 01:00
 
+    # Now the task is saved; listing should show it.
     list_reply = agent.try_tier1_instant_reply("what are my tasks", cfg)
-
     assert list_reply is not None
     assert "Exam" in list_reply
     assert "pending task" in list_reply.lower()
@@ -101,26 +109,31 @@ def test_add_task_then_what_are_my_tasks_lists_task(isolated_home):
 def test_a6_a7_banglish_task_cleanup_today_default_and_complete_routing(isolated_home):
     cfg = config.get_agent_config()
 
-    exam_before = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    # "amar kal exam ache" — exam name present ("Exam"), but time missing,
+    # so FSM asks for the time before saving.
     exam_reply = agent.try_tier1_instant_reply("amar kal exam ache", cfg)
-    exam_after = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     assert exam_reply is not None
-    assert "Added 'Exam'" in exam_reply
+    # Slot-filling should ask for the time.
+    assert "what time" in exam_reply.lower()
     tasks = memory.load_tasks()
-    assert [task["title"] for task in tasks] == ["Exam"]
-    assert tasks[0]["due_date"] in {exam_before, exam_after}
+    assert len(tasks) == 0
 
-    today_before = datetime.now().strftime("%Y-%m-%d")
+    # Now the user replies with the time.
+    exam_reply2 = agent.try_tier1_instant_reply("sokal 1 tai", cfg)
+    assert exam_reply2 is not None
+    # Now reply with "sokal 2 ta" for Buy Milk
     milk_reply = agent.try_tier1_instant_reply("add task buy milk", cfg)
-    today_after = datetime.now().strftime("%Y-%m-%d")
-
     assert milk_reply is not None
-    assert "Added 'Buy Milk'" in milk_reply
-    assert "Could not tell which day" not in milk_reply
+    # buy milk: title present but time missing -> slot-filling asks for time.
+    assert "What time?" in milk_reply
     milk_tasks = [task for task in memory.load_tasks() if task["title"] == "Buy Milk"]
-    assert len(milk_tasks) == 1
-    assert milk_tasks[0]["due_date"] in {today_before, today_after}
+    assert len(milk_tasks) == 0
+
+    # Now supply the time for Buy Milk.
+    milk_reply2 = agent.try_tier1_instant_reply("sokal 2 ta", cfg)
+    assert milk_reply2 is not None
+    assert "Added 'Buy Milk'" in milk_reply2
 
     for phrase in ("amar assignment sesh korsi", "assignment done"):
         tier, instant = agent.route_message(phrase, cfg)
