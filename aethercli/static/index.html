@@ -501,7 +501,7 @@
     .wf-stage {
       position: relative;
       flex: 1;
-      min-height: 290px;
+      min-height: 380px;
       border-radius: 16px;
       background:
         radial-gradient(circle at 20% 28%, rgba(56, 189, 248, 0.10), transparent 46%),
@@ -512,8 +512,7 @@
       user-select: none;
     }
     #wf-particles,
-    #wf-svg,
-    #wf-nodes {
+    #wf-svg {
       position: absolute;
       inset: 0;
       width: 100%;
@@ -521,6 +520,34 @@
     }
     #wf-particles { pointer-events: none; }
     #wf-svg { pointer-events: none; }
+    /* Strict lane isolation: each lane is its own positioned, clipped container.
+       Nodes are absolutely placed relative to their lane, so a node can never
+       render outside its lane or cover the other lane's header. */
+    #planned-lane,
+    #actual-lane {
+      position: absolute;
+      left: 0;
+      width: 100%;
+      overflow: hidden;
+    }
+    #planned-lane {
+      top: 0;
+      height: 47%;
+    }
+    #actual-lane {
+      top: 53%;
+      bottom: 0;
+    }
+    .wf-lane-empty {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      color: var(--muted);
+      font-size: 12.5px;
+      pointer-events: none;
+      white-space: nowrap;
+    }
     .wf-lane-tag {
       position: absolute;
       left: 16px;
@@ -541,7 +568,7 @@
       border: 1px solid rgba(56, 189, 248, 0.35);
     }
     .wf-lane-tag.actual {
-      top: 52%;
+      top: 14px;
       color: #10b981;
       background: rgba(16, 185, 129, 0.12);
       border: 1px solid rgba(16, 185, 129, 0.35);
@@ -695,14 +722,6 @@
     .wf-ctx-item.del .ctx-ico { color: var(--danger, #f87171); }
     .wf-ctx-item.del:hover { background: rgba(248, 113, 113, 0.16); color: #fecaca; }
     .wf-ctx-item:not(.del):hover { background: rgba(148, 163, 184, 0.14); color: #f1f5f9; }
-    .wf-empty {
-      position: absolute;
-      left: 50%;
-      transform: translateX(-50%);
-      color: var(--muted);
-      font-size: 12.5px;
-      pointer-events: none;
-    }
     .wf-footer {
       display: flex;
       flex-direction: column;
@@ -1337,14 +1356,19 @@
             <g id="wf-paths"></g>
             <g id="wf-pulses"></g>
           </svg>
-          <span class="wf-lane-tag plan">What to Do · Planned</span>
-          <span class="wf-lane-tag actual">What I Did · Actual</span>
+          <div id="planned-lane">
+            <span class="wf-lane-tag plan">What to Do · Planned</span>
+            <div id="wf-nodes-plan"></div>
+          </div>
+          <div id="actual-lane">
+            <span class="wf-lane-tag actual">What I Did · Actual</span>
+            <div id="wf-nodes-actual"></div>
+          </div>
           <div class="wf-date-nav" title="Browse workflow history by date">
             <button id="wf-prev-day" type="button" title="Previous day">◀</button>
             <input type="date" id="wf-date-input" />
             <button id="wf-next-day" type="button" title="Next day">▶</button>
           </div>
-          <div id="wf-nodes"></div>
         </div>
         <div class="wf-footer">
           <div class="wf-controls">
@@ -2167,7 +2191,10 @@ function renderState(state) {
     // Graphically Animated Moving Visual Workflow Board (60fps rAF + SVG Bezier)
     // =========================================================================
     const wfStage = document.getElementById("wf-stage");
-    const wfNodesEl = document.getElementById("wf-nodes");
+    const wfPlannedLane = document.getElementById("planned-lane");
+    const wfActualLane = document.getElementById("actual-lane");
+    const wfNodesEl = document.getElementById("wf-nodes-plan");
+    const wfNodesActualEl = document.getElementById("wf-nodes-actual");
     const wfPathsEl = document.getElementById("wf-paths");
     const wfPulsesEl = document.getElementById("wf-pulses");
     const wfCanvas = document.getElementById("wf-particles");
@@ -2191,13 +2218,12 @@ function renderState(state) {
 
     function buildWorkflowNodes(data) {
       currentWorkflowData = data || { what_to_do: [], what_i_did: [] };
-      const rect = wfStage.getBoundingClientRect();
-      wfViewport.w = Math.max(1, rect.width || 720);
-      wfViewport.h = Math.max(1, rect.height || 340);
-      const w = Math.max(520, wfViewport.w);
-      const h = Math.max(290, wfViewport.h);
-
+      // Keep the stage-level viewport cached (particle canvas + resize handling).
+      const stageRect = wfStage.getBoundingClientRect();
+      wfViewport.w = Math.max(1, stageRect.width || 720);
+      wfViewport.h = Math.max(1, stageRect.height || 340);
       wfNodesEl.innerHTML = "";
+      wfNodesActualEl.innerHTML = "";
       wfPathsEl.innerHTML = "";
       wfPulsesEl.innerHTML = "";
       wfNodes = [];
@@ -2205,46 +2231,53 @@ function renderState(state) {
 
       const planItems = currentWorkflowData.what_to_do || [];
       const didItems = currentWorkflowData.what_i_did || [];
+      // Each lane's node layer is positioned inside #wf-stage; the edge SVG is
+      // stage-wide, so convert lane-relative node coords to stage coords with these offsets.
+      const stageOffsets = [
+        wfPlannedLane.getBoundingClientRect(),
+        wfActualLane.getBoundingClientRect(),
+      ].map((lr) => ({
+        x: lr.left - stageRect.left,
+        y: lr.top - stageRect.top,
+      }));
 
-      const placeLane = (items, lane, yRatio) => {
+      const showLaneEmpty = (container, lane) => {
+        const empty = document.createElement("div");
+        empty.className = "wf-lane-empty";
+        const todayIso = localIsoDate();
+        const isUpcoming = (currentWorkflowData.date || todayIso) >= todayIso;
+        empty.textContent = lane === "plan"
+          ? (isUpcoming ? "No planned tasks ahead" : "No planned tasks for this date")
+          : "No logged activities for this date";
+        container.appendChild(empty);
+      };
+
+      const placeLane = (items, lane, yRatio, laneEl, nodesContainer, stageOffset) => {
         // Filter out items with empty/blank labels to avoid zero-width overlap.
         const validItems = items.filter(
           (it) => it && it.label && it.label.trim().length > 0
         );
         if (!validItems.length) {
-          const empty = document.createElement("div");
-          empty.className = "wf-empty";
-          empty.style.top = lane === "plan" ? "26%" : "74%";
-          const todayIso = localIsoDate();
-          const isUpcoming = (currentWorkflowData.date || todayIso) >= todayIso;
-          empty.textContent = lane === "plan"
-            ? (isUpcoming ? "No planned tasks ahead" : "No planned tasks for this date")
-            : "No logged activities for this date";
-          wfNodesEl.appendChild(empty);
+          showLaneEmpty(nodesContainer, lane);
           return [];
         }
-        // If after filtering nothing valid remains, show the "none" empty state
-        // instead of rendering zero-width nodes.
-        if (!validItems.length) {
-          const empty = document.createElement("div");
-          empty.className = "wf-empty";
-          empty.style.top = lane === "plan" ? "26%" : "74%";
-          const todayIso = localIsoDate();
-          const isUpcoming = (currentWorkflowData.date || todayIso) >= todayIso;
-          empty.textContent = lane === "plan"
-            ? (isUpcoming ? "No planned tasks ahead" : "No planned tasks for this date")
-            : "No logged activities for this date";
-          wfNodesEl.appendChild(empty);
-          return [];
-        }
+        // Lane-scoped geometry: every coordinate below is relative to this
+        // lane container, so nodes can never leave their lane.
+        const laneW = Math.max(520, laneEl.clientWidth || wfStage.clientWidth || 720);
+        const laneH = Math.max(160, laneEl.clientHeight || 140);
         const padX = 28;
-        const usableW = Math.max(200, w - padX * 2 - 155);
+        const nodeW = 152;
+        const usableW = Math.max(nodeW + 4, laneW - padX * 2 - nodeW);
         const stepX = validItems.length > 1 ? usableW / (validItems.length - 1) : 0;
+        const homeY = laneH * yRatio;
         const laneNodes = [];
 
         validItems.forEach((item, idx) => {
-          const homeX = validItems.length === 1 ? (w - 155) * 0.35 : padX + idx * stepX;
-          const homeY = h * yRatio;
+          let homeX = validItems.length === 1
+            ? Math.min(padX, Math.max(4, (laneW - nodeW) * 0.35))
+            : padX + idx * stepX;
+          // Hard clamp: even the last node of a long chain stays inside the lane.
+          homeX = Math.max(4, Math.min(homeX, laneW - nodeW - 4));
           const el = document.createElement("div");
           let cls = `wf-node ${lane}`;
           let icon = "◎";
@@ -2268,17 +2301,25 @@ function renderState(state) {
 </div>
             </div>
           `;
-          wfNodesEl.appendChild(el);
+          nodesContainer.appendChild(el);
           // Measure once at build time; the 60fps loop uses these cached dimensions.
           const nodeWidth = el.offsetWidth || 152;
           const nodeHeight = el.offsetHeight || 50;
 
           const nodeObj = {
+            id: nodeId,
+            el,
+            lane,
+            homeX,
             homeY,
             baseX: homeX,
             baseY: homeY,
             x: homeX,
             y: homeY,
+            // Stage-space start position for the edge/pulse SVG (stage-wide,
+            // while the node DOM layer is lane-scoped).
+            sx: homeX + stageOffset.x,
+            sy: homeY + stageOffset.y,
             phase: idx * 1.15 + (lane === "actual" ? 2.1 : 0.4),
             w: nodeWidth,
             h: nodeHeight,
@@ -2291,15 +2332,20 @@ function renderState(state) {
             // Don't start a drag when the user is activating the delete button.
             if (ev.target.closest && ev.target.closest(".wf-node-del")) return;
             wfDragNode = nodeObj;
-            const sr = wfStage.getBoundingClientRect();
-            wfDragOffset.x = ev.clientX - sr.left - nodeObj.x;
-            wfDragOffset.y = ev.clientY - sr.top - nodeObj.y;
+            const lr = laneEl.getBoundingClientRect();
+            wfDragOffset.x = ev.clientX - lr.left - nodeObj.x;
+            wfDragOffset.y = ev.clientY - lr.top - nodeObj.y;
+            nodeObj.sx = nodeObj.x + stageOffset.x;
+            nodeObj.sy = nodeObj.y + stageOffset.y;
             el.setPointerCapture(ev.pointerId);
           });
           el.addEventListener("dblclick", (ev) => {
+            // Double-click snaps the node back to its ordered home spot in the lane.
             if (ev.target.closest && ev.target.closest(".wf-node-del")) return;
             nodeObj.baseX = nodeObj.homeX;
             nodeObj.baseY = nodeObj.homeY;
+            nodeObj.sx = nodeObj.homeX + stageOffset.x;
+            nodeObj.sy = nodeObj.homeY + stageOffset.y;
           });
 
           // Direct per-node delete via the × button.
@@ -2325,8 +2371,8 @@ function renderState(state) {
         return laneNodes;
       };
 
-      const planNodes = placeLane(planItems, "plan", 0.21);
-      const didNodes = placeLane(didItems, "actual", 0.68);
+      const planNodes = placeLane(planItems, "plan", 0.42, wfPlannedLane, wfNodesEl, stageOffsets[0]);
+      const didNodes = placeLane(didItems, "actual", 0.48, wfActualLane, wfNodesActualEl, stageOffsets[1]);
 
       const connectChain = (nodes) => {
         for (let i = 0; i < nodes.length - 1; i++) {
@@ -2360,10 +2406,12 @@ function renderState(state) {
 
     function workflowEdgePath(e) {
       // Bezier geometry from cached node positions + build-time measured sizes (no live DOM reads).
-      const x1 = e.from.x + (e.from.w || 152);
-      const y1 = e.from.y + (e.from.h || 50) * 0.5;
-      const x2 = e.to.x;
-      const y2 = e.to.y + (e.to.h || 50) * 0.5;
+      // Uses stage-space sx/sy because the edge SVG spans the whole stage,
+      // while node DOM layers are lane-scoped.
+      const x1 = e.from.sx + (e.from.w || 152);
+      const y1 = e.from.sy + (e.from.h || 50) * 0.5;
+      const x2 = e.to.sx;
+      const y2 = e.to.sy + (e.to.h || 50) * 0.5;
       const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
       return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
     }
@@ -2376,10 +2424,10 @@ function renderState(state) {
           const len = e.path.getTotalLength();
           e.len = len > 1 ? len : 0;
         } catch (_) {
-          const x1 = e.from.x + (e.from.w || 152);
-          const x2 = e.to.x;
-          const y1 = e.from.y + (e.from.h || 50) * 0.5;
-          const y2 = e.to.y + (e.to.h || 50) * 0.5;
+          const x1 = e.from.sx + (e.from.w || 152);
+          const x2 = e.to.sx;
+          const y1 = e.from.sy + (e.from.h || 50) * 0.5;
+          const y2 = e.to.sy + (e.to.h || 50) * 0.5;
           e.len = Math.hypot(x2 - x1, y2 - y1);
         }
       }
@@ -2426,7 +2474,9 @@ function renderState(state) {
       // Optimistic: remove from the live board so the node disappears instantly.
       wfNodes = wfNodes.filter(n => n.id !== nodeId);
       wfEdges = wfEdges.filter(e => e.from.id !== nodeId && e.to.id !== nodeId);
-      const target = wfNodesEl.querySelector(`.wf-node-del[data-nid="${CSS.escape(nodeId)}"]`);
+      // Nodes live in either lane container — remove from both.
+      const sel = `.wf-node-del[data-nid="${CSS.escape(nodeId)}"]`;
+      const target = wfNodesEl.querySelector(sel) || wfNodesActualEl.querySelector(sel);
       if (target) target.closest(".wf-node").remove();
       try {
         const res = await postJson("/api/workflow/node/delete", { id: nodeId, date: dateStr || selectedWfDate });
@@ -2461,11 +2511,21 @@ function renderState(state) {
 
     wfStage.addEventListener("pointermove", (ev) => {
       if (!wfDragNode) return;
+      // Clamp strictly inside the node's own lane so it can never escape into
+      // the other lane or cover a header badge.
+      const lane = wfDragNode.lane === "actual" ? wfActualLane : wfPlannedLane;
+      const lr = lane.getBoundingClientRect();
       const sr = wfStage.getBoundingClientRect();
-      wfDragNode.baseX = Math.max(8, Math.min(sr.width - 160, ev.clientX - sr.left - wfDragOffset.x));
-      wfDragNode.baseY = Math.max(8, Math.min(sr.height - 58, ev.clientY - sr.top - wfDragOffset.y));
+      const laneX = lr.left - sr.left;
+      const laneY = lr.top - sr.top;
+      const maxL = Math.max(4, lr.width - wfDragNode.w - 4);
+      const maxT = Math.max(4, lr.height - wfDragNode.h - 4);
+      wfDragNode.baseX = Math.max(4, Math.min(maxL, ev.clientX - lr.left - wfDragOffset.x));
+      wfDragNode.baseY = Math.max(4, Math.min(maxT, ev.clientY - lr.top - wfDragOffset.y));
       wfDragNode.x = wfDragNode.baseX;
       wfDragNode.y = wfDragNode.baseY;
+      wfDragNode.sx = wfDragNode.x + laneX;
+      wfDragNode.sy = wfDragNode.y + laneY;
     });
     window.addEventListener("pointerup", () => {
       if (wfDragNode) {
@@ -2522,10 +2582,10 @@ function renderState(state) {
         if (e.len > 1) {
           const t = ((ts * 0.00045) + e.offset) % 1;
           const mt = 1 - t;
-          const x1 = e.from.x + (e.from.w || 152);
-          const y1 = e.from.y + (e.from.h || 50) * 0.5;
-          const x2 = e.to.x;
-          const y2 = e.to.y + (e.to.h || 50) * 0.5;
+          const x1 = e.from.sx + (e.from.w || 152);
+          const y1 = e.from.sy + (e.from.h || 50) * 0.5;
+          const x2 = e.to.sx;
+          const y2 = e.to.sy + (e.to.h || 50) * 0.5;
           const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
           const cx1 = x1 + dx;
           const cy1 = y1;
