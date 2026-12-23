@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import config, db
+from . import config
 
 DATA_DIR = config.CONFIG_DIR
 TASKS_FILE = DATA_DIR / "tasks.json"
@@ -21,8 +21,6 @@ PROFILE_FILE = DATA_DIR / "profile.json"
 LOGS_FILE = DATA_DIR / "daily_logs.json"
 EVENTS_FILE = DATA_DIR / "events.json"
 ACTIVITY_FILE = DATA_DIR / "activity_log.json"
-DAILY_PLANS_FILE = DATA_DIR / "daily_plans.json"
-DB_FILE = DATA_DIR / "aether.db"
 
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _WEEKDAYS = {
@@ -48,16 +46,7 @@ _MONTH_DAY_RE = re.compile(
     r"\b(" + "|".join(_MONTHS.keys()) + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
     re.IGNORECASE,
 )
-_DAY_MONTH_RE = re.compile(
-    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + "|".join(_MONTHS.keys()) + r")\b",
-    re.IGNORECASE,
-)
-_MONTH_DAY_RE = re.compile(
-    r"\b(" + "|".join(_MONTHS.keys()) + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
-    re.IGNORECASE,
-)
-
-_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_TARIKH_RE = re.compile(r"\b(\d{1,2})\s+tarikh\b", re.IGNORECASE)
 
 
 def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
@@ -70,7 +59,7 @@ def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
         return m.group(1)
 
     now = base_dt or datetime.now()
-    low = re.sub(r"[?!.,。]+", " ", s.lower())
+    low = re.sub(r"[?!.,।]+", " ", s.lower())
     low = re.sub(r"\s+", " ", low).strip()
     tokens = set(low.split())
 
@@ -110,7 +99,7 @@ def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
             pass
 
     # Banglish "24 tarikh" -> the 24th (this month if not yet passed, else next month).
-    tm = re.search(r"\b(\d{1,2})\s+tarikh\b", low)
+    tm = _TARIKH_RE.search(low)
     if tm:
         day = int(tm.group(1))
         year = now.year
@@ -131,7 +120,6 @@ def resolve_relative_date(text: str, base_dt: datetime | None = None) -> str:
 
     return ""
 
-
 # Thread-safe in-memory RAM cache keyed by resolved Path -> (st_mtime_ns, data)
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[Path, tuple[int, Any]] = {}
@@ -150,30 +138,21 @@ def init_manager() -> None:
     """Create the data directory and any missing files (idempotent, fast-cached)."""
     global _INIT_DIR
     with _CACHE_LOCK:
-        if _INIT_DIR == DATA_DIR and TASKS_FILE.exists() and EVENTS_FILE.exists() and ACTIVITY_FILE.exists() and DAILY_PLANS_FILE.exists():
+        if _INIT_DIR == DATA_DIR and TASKS_FILE.exists() and EVENTS_FILE.exists() and ACTIVITY_FILE.exists():
             return
         config.ensure_dirs()
         if not TASKS_FILE.exists():
-            config.atomic_write_json(TASKS_FILE, [])
-            config.backup_if_valid(TASKS_FILE)
+            TASKS_FILE.write_text("[]")
         if not PROFILE_FILE.exists():
-            config.atomic_write_json(PROFILE_FILE, {
-                "name": "", "language": config.DEFAULT_LANGUAGE, "facts": [], "preferences": [],
-            })
-            config.backup_if_valid(PROFILE_FILE)
+            PROFILE_FILE.write_text(json.dumps(
+                {"name": "", "language": config.DEFAULT_LANGUAGE, "facts": [], "preferences": []},
+                indent=2))
         if not LOGS_FILE.exists():
-            config.atomic_write_json(LOGS_FILE, {})
-            config.backup_if_valid(LOGS_FILE)
+            LOGS_FILE.write_text("{}")
         if not EVENTS_FILE.exists():
-            config.atomic_write_json(EVENTS_FILE, [])
-            config.backup_if_valid(EVENTS_FILE)
+            EVENTS_FILE.write_text("[]")
         if not ACTIVITY_FILE.exists():
-            config.atomic_write_json(ACTIVITY_FILE, [])
-            config.backup_if_valid(ACTIVITY_FILE)
-        if not DAILY_PLANS_FILE.exists():
-            config.atomic_write_json(DAILY_PLANS_FILE, {})
-            config.backup_if_valid(DAILY_PLANS_FILE)
-        _RECENCY_INDEX.clear()
+            ACTIVITY_FILE.write_text("[]")
         _INIT_DIR = DATA_DIR
 
 
@@ -194,134 +173,153 @@ def _read_json(path: Path, default: Any) -> Any:
             return copy.deepcopy(cached[1])
 
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            _CACHE.pop(path, None)
-            return copy.deepcopy(default)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt JSON: keep the bad file as <name>.corrupt and restore from .bak.
-            recovered = config.recover_json_file(path)
-            _RECENCY_INDEX.clear()
-            if recovered is None:
-                _CACHE.pop(path, None)
-                return copy.deepcopy(default)
-            data = recovered
-            try:
-                mtime_ns = path.stat().st_mtime_ns
-            except OSError:
-                mtime_ns = 0
-        except OSError:
+            data = json.loads(path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
             return copy.deepcopy(default)
 
         _CACHE[path] = (mtime_ns, copy.deepcopy(data))
         _RECENCY_INDEX.clear()
-        return copy.deepcopy(data)
+        return data
 
 
 def _write_json(path: Path, data: Any) -> None:
-    config.backup_if_valid(path)
-    config.atomic_write_json(path, data)
+    with _CACHE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        try:
+            mtime_ns = path.stat().st_mtime_ns
+            _CACHE[path] = (mtime_ns, copy.deepcopy(data))
+        except OSError:
+            _CACHE.pop(path, None)
+        _RECENCY_INDEX.clear()
 
 
+# ---------------------------------------------------------------------------
+# tasks
+# ---------------------------------------------------------------------------
 def _task_sort_key(task: dict) -> str:
-    return task.get("due_date", "") or ""
+    return (task.get("due_date") or "9999-99-99").strip()
 
 
 def _event_sort_key(event: dict) -> str:
-    return event.get("date", "") or ""
+    return (event.get("date") or "9999-99-99").strip()
 
 
 def load_tasks() -> list[dict]:
-    """Load all tasks from the database."""
-    return db.get_all_tasks()
+    init_manager()
+    tasks = _read_json(TASKS_FILE, [])
+    if not isinstance(tasks, list):
+        return []
+    return sorted(tasks, key=_task_sort_key)
 
 
 def active_tasks(today_str: str | None = None) -> list[dict]:
-    """Return tasks that are active (not completed and not soft-deleted)."""
-    return db.get_active_tasks(today_str)
+    """Return tasks due today or in the future (>= today) sorted chronologically."""
+    today = (today_str or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    return [
+        t for t in load_tasks()
+        if (t.get("due_date") or today) >= today
+    ]
 
 
 def save_tasks(tasks: list[dict]) -> None:
-    """Persist tasks list (kept for backward compatibility)."""
-    pass  # SQLite handles persistence
+    _write_json(TASKS_FILE, sorted(tasks, key=_task_sort_key))
 
 
-def add_task(
-    title: str,
-    due_date: str | None = None,
-    due_time: str | None = None,
-    notes: str = "",
-    priority: str = "medium",
-    tags: list[str] | None = None,
-    recurring: str | None = None,
-) -> dict:
-    tags_str = ", ".join(tags) if tags else ""
-    task = db.add_task(title, due_date, due_time, notes, priority, tags_str, recurring)
-    due_part = task.get('due_date') or ''
-    time_part = task.get('due_time') or ''
-    if time_part:
-        due_part = f"{due_part} {time_part}" if due_part else time_part
-    log_activity("task-add", f"{title} ({due_part}, pri={priority}, tags={tags or []})")
+def add_task(title: str, due_date: str | None = None, notes: str = "") -> dict:
+    tasks = load_tasks()
+    resolved_due = ""
+    if due_date:
+        resolved_due = resolve_relative_date(due_date) or due_date.strip()
+    else:
+        resolved_due = resolve_relative_date(title) or datetime.now().strftime("%Y-%m-%d")
+    task = {
+        "id": uuid.uuid4().hex[:8],
+        "title": title,
+        "status": "pending",
+        "created_date": datetime.now().strftime("%Y-%m-%d"),
+        "due_date": resolved_due,
+        "notes": notes,
+    }
+    tasks.append(task)
+    save_tasks(tasks)
+    log_activity("task-add", f"{title} ({resolved_due})")
     return task
 
 
-def _find_matching_items(items: list[dict], key: str) -> list[dict]:
-    """Match exact 8-char ids first; otherwise search titles by keyword.
-
-    `key` must already be stripped/lowercased. Keys shorter than
-    `_MIN_KEYWORD_LEN` never match anything (prevents "" matching every title).
-    """
-    if len(key) == 8:
-        exact = [it for it in items if str(it.get("id", "")).lower() == key.lower()]
-        if exact:
-            return exact
-    if len(key) < 2:
-        return []
-    return [it for it in items if key in (it.get("title") or "").lower()]
-
-
 def complete_task(task_id_or_keyword: str) -> str:
-    key = (task_id_or_keyword or "").strip().lower()
-    if len(key) < 2:
-        return "Task id or keyword is required (at least 2 characters)."
     tasks = load_tasks()
-    matched = _find_matching_items(tasks, key)
-    if not matched:
-        return f"No pending task matched '{task_id_or_keyword}'."
-    task = matched[0]
-    # Phase 0b: completion is durable via the completed_at column.
-    if db.complete_task(task["id"]) is None:
-        return f"Could not mark task '{task.get('title')}' as completed."
-    title = task.get("title", "")
-    log_activity("task-complete", title)
-    record_user_activity(f"completed task: {title}", category="task")
-    record_actual_activity(title, category="task")
-    return f"Task '{title}' marked completed."
+    key = (task_id_or_keyword or "").strip().lower()
+    for task in tasks:
+        if task.get("id") == key or key in task.get("title", "").lower():
+            task["status"] = "completed"
+            save_tasks(tasks)
+            title = task.get("title", "")
+            log_activity("task-complete", title)
+            record_user_activity(f"completed task: {title}", category="task")
+            record_actual_activity(title, category="task")
+            return f"Task '{title}' marked completed."
+    return f"No pending task matched '{task_id_or_keyword}'."
 
 
 def delete_task(task_id_or_keyword: str) -> str:
-    key = (task_id_or_keyword or "").strip()
-    if len(key) < 2:
-        return "Task id or keyword is required (at least 2 characters)."
-    result = db.delete_task(key)
-    log_activity("task-delete", key)
-    return result
+    tasks = load_tasks()
+    key = (task_id_or_keyword or "").strip().lower()
+    kept, removed = [], []
+    for task in tasks:
+        (removed if (task.get("id") == key or key in task.get("title", "").lower())
+         else kept).append(task)
+    if removed:
+        save_tasks(kept)
+        log_activity("task-delete", ", ".join(t.get("title", "") for t in removed))
+        return f"Deleted {len(removed)} task(s): {', '.join(t.get('title', '') for t in removed)}"
+    return f"No task matched '{task_id_or_keyword}'."
+
+
+def update_task(
+    task_id_or_keyword: str,
+    title: str | None = None,
+    due_date: str | None = None,
+    notes: str | None = None,
+    status: str | None = None,
+) -> dict | None:
+    """Update a task matched by exact id or case-insensitive title keyword."""
+    key = (task_id_or_keyword or "").strip().lower()
+    if not key:
+        return None
+    tasks = load_tasks()
+    target = next((t for t in tasks if (t.get("id") or "").lower() == key), None)
+    if target is None:
+        target = next((t for t in tasks if key in (t.get("title") or "").lower()), None)
+    if target is None:
+        return None
+
+    if title is not None and str(title).strip():
+        target["title"] = str(title).strip()
+    if due_date is not None and str(due_date).strip():
+        raw_due = str(due_date).strip()
+        target["due_date"] = resolve_relative_date(raw_due) or raw_due
+    if notes is not None:
+        target["notes"] = str(notes).strip()
+    if status is not None:
+        norm_status = str(status).strip().lower()
+        if norm_status in ("pending", "completed"):
+            target["status"] = norm_status
+
+    save_tasks(tasks)
+    log_activity("task-update", f"{target.get('title', '')} ({target.get('due_date', '-')})")
+    return target
 
 
 def toggle_task(task_id: str) -> str:
     """Flip pending <-> completed (sidebar checklist)."""
-    task = db.get_task_by_id(task_id)
-    if not task:
-        return f"Unknown task id '{task_id}'."
-    # Phase 0b: flip the durable completed_at column.
-    if task.get("status") == "completed":
-        result, new_status = db.uncomplete_task(task_id), "pending"
-    else:
-        result, new_status = db.complete_task(task_id), "completed"
-    if result is None:
-        return f"Could not toggle task '{task_id}'."
-    log_activity("task-toggle", f"{task.get('title')} -> {new_status}")
-    return f"Task '{task.get('title')}' -> {new_status}"
+    tasks = load_tasks()
+    for task in tasks:
+        if task.get("id") == task_id:
+            task["status"] = "completed" if task.get("status") != "completed" else "pending"
+            save_tasks(tasks)
+            return f"Task '{task.get('title')}' -> {task['status']}"
+    return f"Unknown task id '{task_id}'."
 
 
 def list_tasks(filter_type: str = "pending") -> str:
@@ -340,83 +338,39 @@ def list_tasks(filter_type: str = "pending") -> str:
 
 
 def rollover_tasks() -> list[dict]:
-    """Unfinished tasks due on/before today. Stamps last_rollover_date in memory."""
-    return db.get_rollover_tasks()
+    """Unfinished tasks due on/before today. Stamps last_rollover_date in
+    the profile so the UI shows carry-over only once per day."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    done = [
+        t for t in load_tasks()
+        if t.get("status") == "pending" and (t.get("due_date") or "9999") <= today
+    ]
+    profile = load_profile()
+    profile["last_rollover_date"] = today
+    save_profile(profile)
+    log_activity("rollover", f"{len(done)} carry-over task(s)")
+    return done
 
 
 def upcoming_tasks(days: int = 3) -> list[dict]:
-    return db.get_upcoming_tasks(days)
+    today = datetime.now().strftime("%Y-%m-%d")
+    limit = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+    return [
+        t for t in load_tasks()
+        if t.get("status") == "pending" and today <= (t.get("due_date") or "9999") <= limit
+    ]
 
 
 def pending_tasks() -> list[dict]:
-    return db.get_pending_tasks()
+    """All pending tasks ordered with earliest due date first."""
+    tasks = [t for t in load_tasks() if t.get("status") == "pending"]
+    return sorted(tasks, key=lambda t: (t.get("due_date") or "9999-99-99", t.get("created_date") or ""))
 
 
 def next_pending_task() -> dict | None:
-    tasks = pending_tasks()
-    return tasks[0] if tasks else None
-
-
-def generate_recurring_tasks() -> list[dict]:
-    """Advance due recurring tasks to their next future occurrence.
-
-    Rolls each task's due_date forward in place. Returns the updated
-    task dicts.
-    """
-    return db.generate_recurring_tasks()
-
-
-# ---------------------------------------------------------------------------
-# Soft-delete / Undo support
-# ---------------------------------------------------------------------------
-def _load_trash() -> list[dict]:
-    init_manager()
-    if not TASKS_FILE.exists():
-        return []
-    raw = _read_json(TASKS_FILE, [])
-    if not isinstance(raw, list):
-        return []
-    # Filter to only soft-deleted tasks
-    return [t for t in raw if t.get("deleted_at") is not None]
-
-
-def _save_trash(trash: list[dict]) -> None:
-    init_manager()
-    config.atomic_write_json(TASKS_FILE, trash)
-
-
-def soft_delete_task(task_id: str) -> dict | None:
-    """Move a task to trash (soft delete). Returns the deleted task or None if not found."""
-    db.soft_delete_task(task_id)
-    log_activity("task-soft-delete", task_id)
-    # Return what we can from the database
-    task = db.get_task_by_id(task_id)
-    if task:
-        return {"id": task.get("id"), "status": "soft-deleted", "title": task.get("title", "")}
-    return None
-
-
-def restore_task(task_id: str) -> dict | None:
-    """Restore a soft-deleted task from trash. Returns restored task or None."""
-    db.restore_task(task_id)
-    log_activity("task-restore", task_id)
-    task = db.get_task_by_id(task_id)
-    if task:
-        return {"id": task.get("id"), "status": "pending", "title": task.get("title", "")}
-    return None
-
-
-def list_trash() -> list[dict]:
-    """List all soft-deleted tasks (newest first)."""
-    trash = _load_trash()
-    return sorted(trash, key=lambda t: t.get("deleted_at", ""), reverse=True)
-
-
-def purge_trash(older_than_minutes: int = 5) -> int:
-    """Remove trash items older than N minutes. Returns count removed."""
-    db.purge_trash(older_than_minutes)
-    log_activity("purge-trash", f"{older_than_minutes}min")
-    return db.purge_trash(older_than_minutes)
+    """Return the highest-priority pending task (earliest due / carry-over first)."""
+    items = pending_tasks()
+    return items[0] if items else None
 
 
 # ---------------------------------------------------------------------------
@@ -458,96 +412,71 @@ def add_event(title: str, when: str = "", notes: str = "") -> dict:
 
 
 def delete_event(event_id_or_keyword: str) -> str:
-    key = (event_id_or_keyword or "").strip().lower()
-    if len(key) < 2:
-        return "Event id or keyword is required (at least 2 characters)."
     events = load_events()
-    matched = [e for e in events if key in (e.get("title") or "").lower() or e.get("id") == key]
-    if not matched:
-        return f"No event matched '{event_id_or_keyword}'."
-    for m in matched:
-        events.remove(m)
-    save_events(events)
-    log_activity("event-delete", f"{matched[0].get('title')} ({event_id_or_keyword})")
-    return f"Deleted event: {matched[0].get('title')}"
+    key = (event_id_or_keyword or "").strip().lower()
+    kept, removed = [], []
+    for ev in events:
+        (removed if (ev.get("id") == key or key in ev.get("title", "").lower())
+         else kept).append(ev)
+    if removed:
+        save_events(kept)
+        log_activity("event-delete", ", ".join(e.get("title", "") for e in removed))
+        return f"Deleted {len(removed)} event(s): {', '.join(e.get('title', '') for e in removed)}"
+    return f"No event matched '{event_id_or_keyword}'."
 
 
 def upcoming_events(limit: int = 5) -> list[dict]:
-    """Return upcoming events (today or later) from the JSON store, up to `limit`.
-
-    Phase 0a: events live in EVENTS_FILE (JSON); the schema has no events
-    table, so db.get_upcoming_events is intentionally not part of Phase 0a.
-    """
-    events = load_events()
+    """Return upcoming/undated events sorted soonest first."""
     today = datetime.now().strftime("%Y-%m-%d")
-    upcoming = [e for e in events if not e.get("date") or e.get("date") >= today]
-    return upcoming[:limit]
+    valid = [
+        ev for ev in load_events()
+        if not ev.get("date") or ev["date"] >= today
+    ]
+    valid.sort(key=lambda e: (e.get("date") or "9999-99-99", e.get("created_at") or ""))
+    return valid[:limit]
 
 
 def list_events(include_past: bool = False) -> str:
-    events = load_events()
-    if include_past:
-        return "\n".join(
-            f"[{e.get('id')}] {e.get('title')} @ {e.get('when')}" for e in events
-        )
-    # Only upcoming
-    upcoming = [e for e in events if e.get("when", "").lower() not in ("past", "completed")]
+    events = load_events() if include_past else upcoming_events(limit=50)
+    if not events:
+        return "No upcoming events."
     return "\n".join(
-        f"[{e.get('id')}] {e.get('title')} @ {e.get('when')}" for e in upcoming
+        f"[{e.get('id')}] {e.get('title')} — {e.get('when', 'upcoming')}"
+        + (f" ({e['notes']})" if e.get("notes") else "")
+        for e in events
     )
 
 
+# ---------------------------------------------------------------------------
+# profile (self-learning)
+# ---------------------------------------------------------------------------
 def load_profile() -> dict:
     init_manager()
-    if not PROFILE_FILE.exists():
-        return {"name": "", "language": config.DEFAULT_LANGUAGE, "facts": [], "preferences": []}
-    return _read_json(PROFILE_FILE, {"name": "", "language": config.DEFAULT_LANGUAGE, "facts": [], "preferences": []})
+    profile = _read_json(PROFILE_FILE, {})
+    profile.setdefault("name", "")
+    profile.setdefault("language", config.DEFAULT_LANGUAGE)
+    profile.setdefault("facts", [])
+    profile.setdefault("preferences", [])
+    profile.setdefault("dated_plans", [])
+    return profile
 
 
 def add_dated_plan(title: str, iso_date: str) -> dict | None:
-    profile = load_profile()
+    """Record a dated plan/event inside profile.json['dated_plans'] (deduped)."""
     clean_title = (title or "").strip()
-    if not clean_title:
+    clean_date = (iso_date or "").strip()
+    if not clean_title or not clean_date:
         return None
-    plan = {
-        "id": uuid.uuid4().hex[:8],
-        "title": clean_title,
-        "date": iso_date,
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    # Dated plans live in the profile (a dict) under a "plans" list;
-    # dedupe on identical title + date.
-    plans = profile.setdefault("plans", [])
-    if any(
-        p.get("title", "").lower() == clean_title.lower() and p.get("date") == iso_date
-        for p in plans
-    ):
-        return plan
-    plans.append(plan)
+    profile = load_profile()
+    plans = profile.setdefault("dated_plans", [])
+    for item in plans:
+        if item.get("date") == clean_date and item.get("title", "").lower() == clean_title.lower():
+            return item
+    entry = {"title": clean_title, "date": clean_date}
+    plans.append(entry)
+    profile["dated_plans"] = plans[-50:]
     save_profile(profile)
-    return plan
-
-
-def save_daily_plan(date_str: str, data: dict) -> None:
-    """Persist a day's AI-drafted plan. Keeps only the last 30 days."""
-    init_manager()
-    plans = _read_json(DAILY_PLANS_FILE, {})
-    if not isinstance(plans, dict):
-        plans = {}
-    plans[date_str] = data
-    for key in sorted(plans.keys())[:-30]:
-        del plans[key]
-    _write_json(DAILY_PLANS_FILE, plans)
-
-
-def load_daily_plan(date_str: str) -> dict | None:
-    """Return the persisted plan for a date key, or None."""
-    init_manager()
-    plans = _read_json(DAILY_PLANS_FILE, {})
-    if not isinstance(plans, dict):
-        return None
-    data = plans.get(date_str)
-    return data if isinstance(data, dict) else None
+    return entry
 
 
 def save_profile(profile: dict) -> None:
@@ -555,39 +484,53 @@ def save_profile(profile: dict) -> None:
 
 
 def get_user_name() -> str:
-    return load_profile().get("name", "")
+    """Return the user's saved name from profile.json (or config.json), else ''."""
+    prof_name = (load_profile().get("name") or "").strip()
+    if prof_name and prof_name not in ("Friend", "Aether"):
+        return prof_name
+    cfg_name = (config.load().get("user_name") or "").strip()
+    if cfg_name and cfg_name not in ("Friend", "Aether"):
+        return cfg_name
+    return ""
 
 
 def set_user_name(name: str) -> str:
+    """Persist the user's name to both profile.json and config.json."""
+    clean = re.sub(r"\s+", " ", (name or "").strip())[:60]
+    if not clean:
+        return ""
     profile = load_profile()
-    profile["name"] = name
+    profile["name"] = clean
     save_profile(profile)
-    log_activity("user-name-set", name)
-    return name
+    cfg = config.load()
+    cfg["user_name"] = clean
+    cfg["onboarded"] = True
+    config.save(cfg)
+    log_activity("profile-name", clean)
+    return clean
 
 
 def add_fact(fact: str) -> str:
-    facts = load_profile().get("facts", [])
-    fact_text = (fact or "").strip()
-    if not fact_text:
-        return "No fact provided."
-    if fact_text not in facts:
-        facts.append(fact_text)
-        save_profile({"facts": facts})
-        log_activity("fact-add", fact_text)
-    return f"Added fact: {fact_text}"
+    """Persist a durable user fact (used by the remember_fact tool)."""
+    fact = (fact or "").strip()
+    if not fact or (fact.startswith("{") and fact.endswith("}")):
+        return "Nothing to remember."
+    profile = load_profile()
+    if fact not in profile["facts"]:
+        profile["facts"].append(fact)
+        save_profile(profile)
+    return f"Remembered: {fact}"
 
 
 def extract_facts(user_message: str, assistant_reply: str, host: str, model: str) -> list[str]:
-    """Self-learning pass: ask the local model to extract durable user facts.
+    """Self-learning pass: ask the local model to extract stable user facts.
 
-    Silent by design — extraction is a bonus, never a blocker. Returns a list
-    of short fact strings (max 5) and merges them into the profile.
+    Silent by design — extraction is a bonus, never a blocker.
     """
     try:
         from ollama import Client
 
-        client = Client(host=host, timeout=45.0)
+        client = Client(host=host)
         prompt = (
             "You extract durable user facts for a personal manager. Understand "
             "English, Bangla, and Banglish (Bengali written in English letters). "
@@ -613,8 +556,6 @@ def extract_facts(user_message: str, assistant_reply: str, host: str, model: str
         if not isinstance(candidates, list):
             return []
         facts: list[str] = []
-        profile = load_profile()
-        existing = profile.get("facts", [])
         for item in candidates[:5]:
             if isinstance(item, dict):
                 continue
@@ -623,30 +564,25 @@ def extract_facts(user_message: str, assistant_reply: str, host: str, model: str
                 item
                 and not (item.startswith("{") and item.endswith("}"))
                 and item.lower() not in ("none", "null", "n/a")
-                and item not in existing
             ):
                 facts.append(item)
-                existing.append(item)
-        if facts:
-            profile["facts"] = existing
-            save_profile(profile)
+                add_fact(item)
         return facts
     except Exception:  # noqa: BLE001
         return []
 
 
+# ---------------------------------------------------------------------------
+# daily logs & user activity log
+# ---------------------------------------------------------------------------
 def log_activity(event: str, detail: str = "") -> None:
-    """Append {ts, time, event, detail} to daily_logs.json under today's date key."""
     today = datetime.now().strftime("%Y-%m-%d")
     logs = _read_json(LOGS_FILE, {})
-    if not isinstance(logs, dict):
-        logs = {}
     day_list = logs.get(today)
     if not isinstance(day_list, list):
         day_list = []
     day_list.append({
         "ts": datetime.now().isoformat(timespec="seconds"),
-        "time": datetime.now().strftime("%I:%M %p"),
         "event": event,
         "detail": detail,
     })
@@ -659,64 +595,82 @@ def log_activity(event: str, detail: str = "") -> None:
 
 
 def record_actual_activity(label: str, category: str = "general", date_str: str | None = None) -> dict | None:
-    """Record actual activity (for workflow board)."""
+    """Append a chronological node to daily_logs.json['actual_activities'][date_str]."""
     init_manager()
+    clean = (label or "").strip()
+    if not clean:
+        return None
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
     now = datetime.now()
-    activity = {
+    logs = _read_json(LOGS_FILE, {})
+    actual_map = logs.get("actual_activities")
+    if not isinstance(actual_map, dict):
+        actual_map = {}
+    day_items = actual_map.get(target_date)
+    if not isinstance(day_items, list):
+        day_items = []
+
+    # Avoid exact consecutive duplicate spam
+    if day_items and day_items[-1].get("label", "").lower() == clean.lower():
+        return day_items[-1]
+
+    entry = {
         "id": uuid.uuid4().hex[:8],
-        "label": label,
-        "category": category,
-        "date_str": date_str or now.strftime("%Y-%m-%d"),
-        "at": now.strftime("%I:%M %p"),
+        "ts": now.isoformat(timespec="seconds"),
+        "time": now.strftime("%H:%M"),
+        "label": clean,
+        "category": (category or "general").strip() or "general",
     }
-    # Append to activity log file
-    activity_file = ACTIVITY_FILE
-    if activity_file.exists():
-        activities = _read_json(activity_file, [])
-    else:
-        activities = []
-    activities.append(activity)
-    _write_json(activity_file, activities)
-    return activity
+    day_items.append(entry)
+    actual_map[target_date] = day_items[-60:]
+    # Prune old actual_activities days beyond 30 days
+    for old_k in sorted(k for k in actual_map.keys() if _ISO_DATE_RE.fullmatch(k))[:-30]:
+        del actual_map[old_k]
+    logs["actual_activities"] = actual_map
+    _write_json(LOGS_FILE, logs)
+    return entry
 
 
 def get_actual_activities(date_str: str | None = None) -> list[dict]:
+    """Return chronological actual_activities for date_str (defaults to today)."""
     init_manager()
-    if date_str:
-        activities = _read_json(ACTIVITY_FILE, [])
-        return [a for a in activities if a.get("date_str") == date_str]
-    return _read_json(ACTIVITY_FILE, [])
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    logs = _read_json(LOGS_FILE, {})
+    actual_map = logs.get("actual_activities")
+    if not isinstance(actual_map, dict):
+        return []
+    items = actual_map.get(target_date)
+    return list(items) if isinstance(items, list) else []
 
 
 def delete_actual_activity(act_id: str, date_str: str | None = None) -> bool:
-    init_manager()
-    activity_file = ACTIVITY_FILE
-    if not activity_file.exists():
+    target_date = date_str or datetime.now().strftime("%Y-%m-%d")
+    logs = _read_json(LOGS_FILE, {})
+    actual_map = logs.get("actual_activities")
+    if not isinstance(actual_map, dict):
         return False
-    activities = _read_json(activity_file, [])
-    activities = [a for a in activities if a.get("id") != act_id]
-    if len(activities) == 0:
-        activity_file.unlink(missing_ok=True)
-    else:
-        _write_json(activity_file, activities)
+    items = actual_map.get(target_date)
+    if not isinstance(items, list):
+        return False
+    kept = [a for a in items if a.get("id") != act_id]
+    if len(kept) == len(items):
+        return False
+    actual_map[target_date] = kept
+    logs["actual_activities"] = actual_map
+    _write_json(LOGS_FILE, logs)
     return True
 
 
 def get_workflow_data(date_str: str | None = None) -> dict:
+    """Build 'What to Do' (planned roadmap) vs 'What I Did' (actual) chains for any YYYY-MM-DD date."""
     init_manager()
-    tasks = load_tasks()
-    events = load_events()
-    actuals = get_actual_activities(date_str)
-    # Build a quick lookup: task_id -> due_time
-    due_time_map = {}
-    for t in tasks:
-        due_time_map[t["id"]] = t.get("due_time") or ""
-
-    planned_nodes: list[dict] = []
     real_today = datetime.now().strftime("%Y-%m-%d")
     target_date = (date_str or "").strip() or real_today
     is_upcoming_view = target_date >= real_today
+    tasks = load_tasks()
+    events = load_events()
 
+    planned_nodes: list[dict] = []
     for ev in events:
         ev_date = (ev.get("date") or "").strip()
         if is_upcoming_view:
@@ -747,16 +701,11 @@ def get_workflow_data(date_str: str | None = None) -> dict:
             include_task = (due == target_date or t.get("created_date") == target_date)
         if not include_task:
             continue
-        # Format the display time: include due_time if set
-        due_time = due_time_map.get(t["id"], "") or ""
-        time_display = due
-        if due_time:
-            time_display = f"{due} · {due_time}"
         planned_nodes.append({
             "id": f"task-{t.get('id')}",
             "label": t.get("title", "Task"),
             "status": t.get("status", "pending"),
-            "time": time_display,
+            "time": due,
             "due_date": due,
             "kind": "task",
         })
@@ -766,7 +715,7 @@ def get_workflow_data(date_str: str | None = None) -> dict:
 
     planned_labels = [n["label"].lower() for n in planned_nodes]
     actual_nodes: list[dict] = []
-    for act in actuals:
+    for act in get_actual_activities(target_date):
         lbl = act.get("label", "")
         lbl_low = lbl.lower()
         cat = act.get("category", "general")
@@ -776,7 +725,7 @@ def get_workflow_data(date_str: str | None = None) -> dict:
         actual_nodes.append({
             "id": act.get("id", ""),
             "label": lbl,
-            "time": act.get("at", ""),
+            "time": act.get("time", ""),
             "category": cat,
             "matched_plan": matched,
         })
@@ -788,66 +737,29 @@ def get_workflow_data(date_str: str | None = None) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Fast search (for slash commands)
-# ---------------------------------------------------------------------------
-def fast_search(query: str, limit: int = 8) -> dict:
-    """Search tasks and events for a query string."""
-    tasks = load_tasks()
-    events = load_events()
-    # Search tasks by title/notes
-    task_matches = [t for t in tasks if query.lower() in (t.get("title") or "").lower()]
-    # Search events by title/when
-    event_matches = [e for e in events if query.lower() in (e.get("title") or "").lower() or query.lower() in (e.get("when") or "").lower()]
-    # Combine and limit
-    all_matches = (task_matches + event_matches)[:limit]
-    return {"matches": all_matches, "type": "tasks_and_events"}
-
-
-# ---------------------------------------------------------------------------
-# Phase 0a: activity log, context snapshot, and FTS search helpers
-# ---------------------------------------------------------------------------
 def load_activity_log() -> list[dict]:
-    """Return the raw user activity log (newest last)."""
     init_manager()
     data = _read_json(ACTIVITY_FILE, [])
     return data if isinstance(data, list) else []
 
 
-def completed_task_titles(date_str: str) -> list[str]:
-    """Titles of tasks completed on `date_str` (from the activity log)."""
-    init_manager()
-    logs = _read_json(LOGS_FILE, {})
-    entries = logs.get(date_str) if isinstance(logs, dict) else None
-    out: list[str] = []
-    for entry in entries or []:
-        if isinstance(entry, dict) and entry.get("event") == "task-complete" and entry.get("detail"):
-            out.append(entry["detail"])
-    return out
-
-
 def record_user_activity(activity: str, category: str = "general") -> dict:
-    """Log a timestamped user activity and return the stored entry dict.
-
-    This is the contract used by the `log_user_activity` tool and by
-    `complete_task` (which records the completed task as activity).
-    """
+    """Log a timestamped user activity (e.g. 'watched movie', 'studied database')."""
     init_manager()
     clean = (activity or "").strip()
-    now = datetime.now()
     entry = {
-        "id": uuid.uuid4().hex[:8],
-        "ts": now.isoformat(timespec="seconds"),
-        "time": now.strftime("%H:%M"),
-        "date": now.strftime("%Y-%m-%d"),
-        "activity": clean,
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "date": datetime.now().strftime("%Y-%m-%d"),
         "category": (category or "general").strip() or "general",
+        "activity": clean,
     }
-    if clean:
-        entries = load_activity_log()
-        entries.append(entry)
-        _write_json(ACTIVITY_FILE, entries[-200:])
-        log_activity(f"activity:{entry['category']}", clean)
+    if not clean:
+        return entry
+    entries = load_activity_log()
+    entries.append(entry)
+    # keep bounded to latest 200 entries
+    _write_json(ACTIVITY_FILE, entries[-200:])
+    log_activity(f"activity:{entry['category']}", clean)
     return entry
 
 
@@ -857,13 +769,46 @@ def recent_activities(limit: int = 6) -> list[dict]:
     return entries[-limit:] if limit > 0 else entries
 
 
+# ---------------------------------------------------------------------------
+# study progress (SQLite-backed via db.py)
+# ---------------------------------------------------------------------------
+def upsert_study_progress(
+    subject: str,
+    completed_topics: Any = None,
+    remaining_topics: Any = None,
+    notes: str | None = None,
+) -> dict:
+    """Create or update study progress for a subject in aether.db."""
+    from . import db
+
+    row = db.upsert_study_progress(
+        subject=subject,
+        completed_topics=completed_topics,
+        remaining_topics=remaining_topics,
+        notes=notes,
+    )
+    log_activity(
+        "study-progress",
+        f"{row['subject']} ({len(row['completed_topics'])} done, {len(row['remaining_topics'])} left)",
+    )
+    return row
+
+
+def list_study_progress() -> list[dict]:
+    """Return all tracked study subjects from aether.db."""
+    from . import db
+
+    return db.list_study_progress()
+
+
+# ---------------------------------------------------------------------------
+# fast indexed snapshot & search (<2ms from RAM cache)
+# ---------------------------------------------------------------------------
 def get_context_snapshot() -> dict:
-    """Return a pre-indexed snapshot of profile, pending tasks, upcoming events,
-    recent activities, facts and preferences. Used by the system prompt and
-    by build_state. All reads are mtime-cached so this stays fast.
-    """
+    """Return a pre-indexed snapshot of profile, pending tasks, upcoming events, and recent activities."""
     with _CACHE_LOCK:
         init_manager()
+        # Trigger mtime checks (fast cached reads; invalidates _RECENCY_INDEX if any file changed)
         profile = load_profile()
         tasks = load_tasks()
         events = load_events()
@@ -875,13 +820,12 @@ def get_context_snapshot() -> dict:
             return _RECENCY_INDEX["snapshot"]
 
         today = datetime.now().strftime("%Y-%m-%d")
-        # Tasks come from SQLite; "pending" = not soft-deleted and not completed.
         pending = sorted(
-            [t for t in tasks if t.get("deleted_at") is None and t.get("completed_at") is None],
-            key=lambda t: (t.get("due_date") or "9999-99-99", t.get("created_at") or ""),
+            [t for t in tasks if t.get("status") == "pending"],
+            key=lambda t: (t.get("due_date") or "9999-99-99", t.get("created_date") or ""),
         )
         upcoming_ev = sorted(
-            [ev for ev in events if not ev.get("date") or ev.get("date") >= today],
+            [ev for ev in events if not ev.get("date") or ev["date"] >= today],
             key=lambda e: (e.get("date") or "9999-99-99", e.get("created_at") or ""),
         )[:5]
 
@@ -892,35 +836,26 @@ def get_context_snapshot() -> dict:
             "recent_activities": activities[-6:],
             "facts": profile.get("facts", []),
             "preferences": profile.get("preferences", []),
-            "daily_plan": load_daily_plan(today),
         }
         _RECENCY_INDEX["key"] = cache_key
         _RECENCY_INDEX["snapshot"] = snapshot
         return snapshot
 
 
-def task_fts_search(keyword: str, limit: int = 8) -> list[dict]:
-    """Search tasks using the SQLite FTS5 index, capped at `limit`.
-
-    Empty or FTS-hostile keywords (quotes, bare operators) fall back to a
-    plain substring scan so `/api/search` never 500s on user input.
-    """
-    kw = (keyword or "").strip()
-    if not kw:
-        return []
-    try:
-        return db.task_fts_search(kw, limit)
-    except Exception:  # noqa: BLE001 - FTS5 syntax errors, locked db, etc.
-        kw_low = kw.lower()
-        hits = [
-            t for t in load_tasks()
-            if kw_low in (t.get("title") or "").lower()
-            or kw_low in (t.get("notes") or "").lower()
-        ]
-        return hits[:limit]
-
-
-def search_tasks(keyword: str) -> list[dict]:
-    """Search tasks by keyword via the FTS index (same guarded fallback)."""
-    return task_fts_search(keyword, limit=50)
-
+def fast_search(query: str, limit: int = 8) -> dict:
+    """Instant keyword/recency search across tasks, facts, events, and activity log."""
+    snap = get_context_snapshot()
+    q = (query or "").strip().lower()
+    if not q:
+        return {
+            "tasks": snap["pending_tasks"][:limit],
+            "events": snap["upcoming_events"][:limit],
+            "facts": snap["facts"][-limit:],
+            "activities": snap["recent_activities"][-limit:],
+        }
+    return {
+        "tasks": [t for t in load_tasks() if q in t.get("title", "").lower() or q in t.get("notes", "").lower()][:limit],
+        "events": [e for e in load_events() if q in e.get("title", "").lower() or q in e.get("when", "").lower()][:limit],
+        "facts": [f for f in snap["facts"] if q in f.lower()][:limit],
+        "activities": [a for a in load_activity_log() if q in a.get("activity", "").lower()][-limit:],
+    }

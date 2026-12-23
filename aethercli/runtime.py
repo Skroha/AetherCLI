@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import agent, config, memory, ollama_setup, os_tools
+from . import agent, config, memory, model_downloader, ollama_setup, os_tools
 from .routes import handle_get, handle_post
 from .routes.base import RequestError
 
@@ -177,6 +177,15 @@ class AppRuntime:
             "needs_permission": False,
             "permission_dismissed": False,
         }
+        # Local model download status
+        self._local_model_status: dict[str, Any] = {
+            "active": False,
+            "status": "idle",
+            "percent": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+        }
+        self._local_model_thread: threading.Thread | None = None
         self._setup_state: dict[str, Any] = {"stage": "detecting"}
         self._setup_thread_running = False
 
@@ -220,7 +229,6 @@ class AppRuntime:
         agent.set_host(
             resolved_cfg.get("host", config.DEFAULT_HOST),
             resolved_cfg.get("language"),
-            fast_model=fast_model,
         )
 
         has_fast = (
@@ -231,6 +239,14 @@ class AppRuntime:
             self._pull_status.update({"status": "ready", "percent": 100, "needs_permission": False})
         else:
             self._pull_status.update({"status": "missing", "percent": 0, "needs_permission": True})
+
+        # Check and trigger local model download if needed
+        if config.is_local_model_available():
+            self._local_model_status.update({"status": "ready", "percent": 100})
+        else:
+            self._local_model_status.update({"status": "missing", "percent": 0, "needs_permission": True})
+            if auto_bootstrap:
+                self.start_local_model_download()
 
         detected = ollama_setup.detect(resolved_cfg.get("host", config.DEFAULT_HOST))
         self._setup_state = self._stage_from_detection(detected)
@@ -298,6 +314,53 @@ class AppRuntime:
                 self.refresh_installed_models()
             except Exception:  # noqa: BLE001, S110
                 pass
+
+    # ------------------------------------------------------------------
+    # Local model download
+    # ------------------------------------------------------------------
+    def start_local_model_download(self) -> bool:
+        """Start downloading the Aether-3b GGUF model in background."""
+        if self._local_model_thread and self._local_model_thread.is_alive():
+            return False
+
+        with self._lock:
+            self._local_model_status.update({
+                "active": True,
+                "status": "starting",
+                "percent": 0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+            })
+
+        def _on_progress(progress: dict) -> None:
+            with self._lock:
+                self._local_model_status.update(progress)
+
+        def _worker() -> None:
+            try:
+                model_downloader.download_model(on_progress=_on_progress)
+                with self._lock:
+                    self._local_model_status.update({
+                        "active": False,
+                        "status": "done",
+                        "percent": 100,
+                    })
+            except Exception as exc:
+                with self._lock:
+                    self._local_model_status.update({
+                        "active": False,
+                        "status": f"error: {exc}",
+                        "percent": 0,
+                    })
+
+        self._local_model_thread = threading.Thread(target=_worker, daemon=True, name="aether-local-model-download")
+        self._local_model_thread.start()
+        return True
+
+    def get_local_model_status(self) -> dict[str, Any]:
+        """Get the current local model download status."""
+        with self._lock:
+            return dict(self._local_model_status)
 
     def _stage_from_detection(self, det: dict) -> dict[str, Any]:
         if det.get("ready"):
@@ -641,6 +704,13 @@ class AppRuntime:
         with self._lock:
             installed_models = list(self._installed_models)
         models = config.order_models(installed_models) if installed_models else [cfg["model"]]
+
+        # Add local model to the list if available
+        if config.is_local_model_available():
+            local_name = config.get_local_model_name()
+            if local_name not in models:
+                models.insert(0, local_name)
+
         if cfg["model"] and cfg["model"] not in models:
             models.insert(0, cfg["model"])
 
@@ -685,6 +755,7 @@ class AppRuntime:
             "focus_remaining_sec": self.focus_remaining_sec(),
             "pull_status": self.get_pull_status(),
             "setup_state": self.get_setup_state(),
+            "local_model_status": self.get_local_model_status(),
             "workflow": memory.get_workflow_data(),
         }
 
@@ -1108,6 +1179,16 @@ def make_handler(runtime: AppRuntime, auth_token: str | None = None) -> type[Bas
                         self._send_bytes(INDEX_HTML.read_bytes(), "text/html; charset=utf-8")
                     else:
                         self._send_bytes(b"<h1>Aether UI missing</h1>", "text/html; charset=utf-8", 404)
+                    return
+                if path.startswith("/static/"):
+                    static_file = STATIC_DIR.parent / path.lstrip("/")
+                    if static_file.exists():
+                        content_type = "text/plain"
+                        if path.endswith(".css"): content_type = "text/css"
+                        elif path.endswith(".js"): content_type = "application/javascript"
+                        self._send_bytes(static_file.read_bytes(), content_type)
+                    else:
+                        self._send_bytes(b"File not found", "text/plain", 404)
                     return
                 if path == "/favicon.svg":
                     self._send_bytes(ICON_SVG.encode("utf-8"), "image/svg+xml")

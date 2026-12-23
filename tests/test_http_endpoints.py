@@ -12,7 +12,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from aethercli import config, db, memory, runtime
+from aethercli import agent, config, db, memory, runtime
 
 
 @pytest.fixture
@@ -159,7 +159,7 @@ def test_plan_endpoint_serves_cached_and_template_fallback(running_server, monke
     def boom(*args, **kwargs):
         raise RuntimeError("no LLM in tests")
 
-    monkeypatch.setattr(runtime.agent, "_client_chat", boom)
+    monkeypatch.setattr(agent, "_client_chat", boom)
     post = requests.post(
         f"{base}/api/plan",
         json={"regenerate": True},

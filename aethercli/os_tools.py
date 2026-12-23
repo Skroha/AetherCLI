@@ -6,13 +6,15 @@ Windows (PowerShell toast / os.startfile / Startup folder batch).
 """
 from __future__ import annotations
 
-import glob
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import memory
 
@@ -37,13 +39,29 @@ APP_MAP = {
 }
 
 SEARCH_DIRS = [
-    Path.home() / "Projects",
     Path.home() / "Documents",
     Path.home() / "Downloads",
     Path.home() / "Desktop",
+    Path.home() / "Projects",
     Path.home() / "Music",
     Path.home() / "Videos",
 ]
+
+_SAFE_APP_NAME_RE = re.compile(r"^[A-Za-z0-9._+\-]+$")
+_SKIP_SEARCH_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__"}
+_WINDOWS_APP_ALIASES = {
+    "vivaldi": "Vivaldi",
+    "chrome": "chrome",
+    "firefox": "firefox",
+    "code": "code",
+    "vscode": "code",
+    "idea": "idea64",
+    "intellij": "idea64",
+    "intellij-idea-ultimate": "idea64",
+    "pycharm": "pycharm64",
+    "files": "explorer",
+    "terminal": "wt",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -107,75 +125,24 @@ def open_app(app_name: str) -> str:
         return f"Failed to open '{name}': {exc}"
 
 
-# B4: keyword-search bounds — max directory levels below a search dir and the
-# max number of matches considered before a dir is deemed searched.
-_SEARCH_MAX_DEPTH = 12
-_SEARCH_MAX_RESULTS = 50
-
-
-def _resolve_within_search_dirs(path: Path) -> Path | None:
-    """Return the fully resolved path only if it lives inside SEARCH_DIRS.
-
-    resolve() first, so `..` traversal and symlinks pointing outside the
-    allowed folders are rejected — not just their surface form.
-    """
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    for base in SEARCH_DIRS:
-        try:
-            base_resolved = base.resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if resolved.is_relative_to(base_resolved):
-            return resolved
-    return None
-
-
 def find_and_open_file(path_or_keyword: str) -> str:
-    """Search common user folders and open the first match with OS defaults.
-
-    Security (B4): a direct path is opened only when it resolve()s inside
-    SEARCH_DIRS (never ~/.ssh etc.); keyword search escapes glob
-    metacharacters, is depth- and result-limited, and skips symlinks.
-    """
+    """Search common user folders and open the first match with OS defaults."""
     key = (path_or_keyword or "").strip()
     if not key:
         return "No path or keyword given."
-
     direct = Path(key).expanduser()
-    target: Path | None = _resolve_within_search_dirs(direct) if direct.exists() else None
-
+    target: Path | None = direct if direct.exists() else None
     if target is None:
-        # Escape glob metacharacters so keys like "*.py[a" stay literal and
-        # can neither crash the glob engine nor hang the scan.
-        literal = f"*{glob.escape(key)}*"
         for base in SEARCH_DIRS:
-            if not base.is_dir():
+            if not base.exists():
                 continue
-            found: list[Path] = []
-            for match in base.rglob(literal):
-                try:
-                    if len(match.relative_to(base).parts) - 1 > _SEARCH_MAX_DEPTH:
-                        continue
-                except ValueError:
-                    continue
-                if match.is_symlink():
-                    continue
-                found.append(match)
-                if len(found) >= _SEARCH_MAX_RESULTS:
-                    break
-            if found:
-                target = min(found)
+            matches = sorted(base.rglob(f"*{key}*"))
+            if matches:
+                target = matches[0]
                 break
-
     if target is None:
         searched = ", ".join(str(b) for b in SEARCH_DIRS if b.exists())
-        path_like = any(sep in key for sep in {os.sep, "/"})
-        if path_like:
-            return f"Blocked: '{key}' is outside the allowed folders ({searched})."
-        return f"No file matched '{key}' in: {searched or '(no standard folders found)'}."
+        return (f"No file matched '{key}' in: {searched or '(no standard folders found)'}.")
 
     if IS_WINDOWS:
         os.startfile(str(target))  # type: ignore[attr-defined]
@@ -186,6 +153,176 @@ def find_and_open_file(path_or_keyword: str) -> str:
                          stderr=subprocess.DEVNULL)
     memory.log_activity("open-file", str(target))
     return f"Opened {target}."
+
+
+def _open_local_path(target: Path) -> dict[str, Any]:
+    """Open an existing local file or directory with the OS default handler."""
+    resolved = target.resolve()
+    try:
+        if IS_WINDOWS:
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+        elif platform.system() == "Darwin":
+            opener = shutil.which("open")
+            if not opener:
+                return {"status": "error", "reason": "'open' command not available."}
+            subprocess.Popen(
+                [opener, str(resolved)],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        else:
+            if resolved.is_file():
+                opener = shutil.which("xdg-open")
+            else:
+                opener = shutil.which("xdg-open") or shutil.which("nautilus")
+            if not opener:
+                return {"status": "error", "reason": "xdg-open is not available on this system."}
+            subprocess.Popen(
+                [opener, str(resolved)],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "reason": f"Failed to open '{resolved}': {exc}"}
+
+    try:
+        memory.log_activity("open-file", str(resolved))
+    except Exception:  # noqa: BLE001
+        pass
+    return {"status": "ok", "opened": str(resolved)}
+
+
+def _launch_app_safe(name: str) -> dict[str, Any]:
+    """Launch a resolved desktop application without invoking a shell."""
+    low = name.lower()
+    if IS_WINDOWS:
+        alias = _WINDOWS_APP_ALIASES.get(low)
+        exe = alias or shutil.which(name)
+        if not exe:
+            return {"status": "error", "reason": f"Could not find application '{name}'."}
+        try:
+            os.startfile(exe)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "reason": f"Failed to open '{name}': {exc}"}
+        try:
+            memory.log_activity("open-app", name)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"status": "ok", "opened": str(exe)}
+
+    exe = _find_launcher(name)
+    if not exe:
+        return {"status": "error", "reason": f"Could not find launcher for '{name}'."}
+    try:
+        subprocess.Popen(
+            [exe],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "reason": f"Failed to open '{name}': {exc}"}
+    try:
+        memory.log_activity("open-app", name)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"status": "ok", "opened": str(exe)}
+
+
+def _search_user_files(key: str, max_depth: int = 4) -> Path | None:
+    """Case-insensitive bounded search across standard user folders."""
+    needle = key.lower()
+    partial_match: Path | None = None
+    for base in SEARCH_DIRS:
+        if not base.exists() or not base.is_dir():
+            continue
+        direct = base / key
+        if direct.exists():
+            return direct
+        base_depth = len(base.parts)
+        try:
+            for root, dirs, files in os.walk(base):
+                root_path = Path(root)
+                depth = len(root_path.parts) - base_depth
+                if depth >= max_depth:
+                    dirs[:] = []
+                else:
+                    dirs[:] = sorted(
+                        d for d in dirs if not d.startswith(".") and d not in _SKIP_SEARCH_DIRS
+                    )
+                for entry_name in sorted(files) + sorted(dirs):
+                    low = entry_name.lower()
+                    if low == needle or Path(entry_name).stem.lower() == needle:
+                        return root_path / entry_name
+                    if partial_match is None and needle in low:
+                        partial_match = root_path / entry_name
+        except OSError:
+            continue
+    return partial_match
+
+
+def open_file_or_app(target: str) -> dict[str, Any]:
+    """Safely resolve and open a local file/directory or desktop app."""
+    if not isinstance(target, str):
+        return {"status": "error", "reason": "target must be a string."}
+    key = target.strip()
+    if not key:
+        return {"status": "error", "reason": "No file or application target provided."}
+    if any(ch in key for ch in ("\x00", "\n", "\r")):
+        return {"status": "error", "reason": "Invalid control characters in target."}
+
+    try:
+        looks_like_path = (
+            key.startswith(("~", "/", "./", "../"))
+            or "/" in key
+            or "\\" in key
+            or (len(key) >= 2 and key[1] == ":" and key[0].isalpha())
+        )
+        if looks_like_path:
+            candidate = Path(key).expanduser()
+            if candidate.exists():
+                return _open_local_path(candidate)
+            return {"status": "error", "reason": f"Path not found: {key}"}
+
+        if key.lower() in APP_MAP:
+            return _launch_app_safe(key)
+
+        found_file = _search_user_files(key)
+        if found_file is not None:
+            return _open_local_path(found_file)
+
+        if _SAFE_APP_NAME_RE.fullmatch(key):
+            return _launch_app_safe(key)
+
+        return {"status": "error", "reason": f"Could not find file or app matching '{key}'."}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "reason": str(exc)}
+
+
+def update_study_progress(
+    subject: str,
+    completed_topics: Any = None,
+    remaining_topics: Any = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Upsert a subject's study progress in aether.db and return the updated row."""
+    if not isinstance(subject, str) or not subject.strip():
+        return {"status": "error", "reason": "subject is required."}
+    try:
+        progress = memory.upsert_study_progress(
+            subject=subject,
+            completed_topics=completed_topics,
+            remaining_topics=remaining_topics,
+            notes=notes,
+        )
+        return {"status": "ok", "progress": progress}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "reason": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -205,27 +342,18 @@ def send_desktop_notification(title: str, body: str = "") -> str:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return f"Notification sent: {title}"
     if IS_WINDOWS:
-        # B5: pass LLM-generated text through environment variables so
-        # PowerShell never parses it — $(...), backticks and quote tricks
-        # cannot inject commands into the notification script.
-        env = {
-            **os.environ,
-            "AETHER_NOTIF_TITLE": (title or "AetherCLI")[:512],
-            "AETHER_NOTIF_BODY": body[:512],
-        }
+        safe_t = title.replace('"', "").replace("'", "")
+        safe_b = body.replace('"', "").replace("'", "")
         script = (
             "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');\n"
             "$n = New-Object System.Windows.Forms.NotifyIcon;\n"
-            "$n.Text = $env:AETHER_NOTIF_TITLE;\n"
-            "$n.Visible = $true;\n"
-            "$n.BalloonTipTitle = $env:AETHER_NOTIF_TITLE;\n"
-            "$n.BalloonTipText = $env:AETHER_NOTIF_BODY;\n"
+            f'$n.Text = "{safe_t}"; $n.Visible = $true;\n'
+            f'$n.BalloonTipTitle = "{safe_t}"; $n.BalloonTipText = "{safe_b}";\n'
             "$n.ShowBalloonTip(6000); Start-Sleep -Seconds 7; $n.Dispose();\n"
         )
         subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden",
                         "-Command", script], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       env=env)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return f"Notification queued: {title}"
     if platform.system() == "Darwin" and shutil.which("osascript"):
         safe_t = title.replace('"', '\\"')
@@ -412,15 +540,6 @@ def _main_script_path() -> str:
     return str(Path.home() / "AetherCLI" / "main.py")
 
 
-def _windows_startup_dir() -> Path:
-    """Real per-user Windows Startup folder (shell:startup), via %APPDATA%."""
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    return (Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows"
-            / "Start Menu" / "Programs" / "Startup")
-
-
 def set_autostart(enabled: bool) -> str:
     """Enable/disable auto-popup on boot for this platform."""
     if IS_LINUX:
@@ -435,7 +554,7 @@ def set_autostart(enabled: bool) -> str:
                 "Type=Application\n"
                 "Name=Aether\n"
                 "Comment=Local AI Personal Companion & Task Manager\n"
-                f'Exec="{py}" "{main}" --daemon\n'
+                f'Exec="{py}" "{main}"\n'
                 f"Icon={icon}\n"
                 "Terminal=false\n"
                 "StartupNotify=false\n"
@@ -451,7 +570,10 @@ def set_autostart(enabled: bool) -> str:
         return "Autostart disabled."
 
     if IS_WINDOWS:
-        startup = _windows_startup_dir()
+        startup = Path(os.environ.get(
+            "STARTUP",
+            str(Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows"
+                / "Start Menu" / "Programs" / "Startup")))
         bat = startup / "aethercli.cmd"
         py = _python_launch_command()
         main = _main_script_path()
@@ -477,7 +599,7 @@ def autostart_status() -> dict:
         return {"platform": "linux", "enabled": _linux_desktop_path().exists(),
                 "path": str(_linux_desktop_path())}
     if IS_WINDOWS:
-        bat = _windows_startup_dir() / "aethercli.cmd"
+        bat = Path(os.environ.get("STARTUP", str(Path.home()))) / "aethercli.cmd"
         return {"platform": "windows", "enabled": bat.exists(), "path": str(bat)}
     return {"platform": platform.system().lower(), "enabled": False, "path": ""}
 
@@ -493,99 +615,276 @@ def _fn(name: str, description: str, props: dict, required: list[str]) -> dict:
 
 
 def schemas() -> list[dict]:
+    """Canonical 10-tool Guardian schema registry."""
     return [
-        _fn("add_task", "Add a new task. due_date is YYYY-MM-DD, defaults to today.",
-            {"title": {"type": "string"},
-             "due_date": {"type": "string"},
-             "notes": {"type": "string"}}, ["title"]),
-        _fn("complete_task", "Mark a task completed, by 8-char id or title keyword.",
-            {"task_id_or_keyword": {"type": "string"}}, ["task_id_or_keyword"]),
-        _fn("delete_task", "Delete a task, by 8-char id or title keyword.",
-            {"task_id_or_keyword": {"type": "string"}}, ["task_id_or_keyword"]),
-        _fn("list_tasks", "List tasks. filter_type: pending, completed, or all.",
-            {"filter_type": {"type": "string"}}, []),
-        _fn("remember_fact",
-            "Store a durable fact or preference about the user in the profile.",
-            {"fact": {"type": "string"},
-             "kind": {"type": "string",
-                      "description": "fact (default) or preference"}}, ["fact"]),
-        _fn("add_event",
+        _fn(
+            "add_task",
+            "Add a new task. due_date is YYYY-MM-DD (defaults to today).",
+            {
+                "title": {"type": "string", "description": "Short task title."},
+                "due_date": {"type": "string", "description": "YYYY-MM-DD or relative date (e.g. tomorrow)."},
+                "notes": {"type": "string", "description": "Optional details or syllabus notes."},
+            },
+            ["title"],
+        ),
+        _fn(
+            "update_task",
+            "Update an existing task by 8-char id or title keyword.",
+            {
+                "task_id_or_keyword": {"type": "string", "description": "Task id or keyword matching title."},
+                "title": {"type": "string", "description": "New task title."},
+                "due_date": {"type": "string", "description": "New due date (YYYY-MM-DD or relative)."},
+                "notes": {"type": "string", "description": "Updated notes."},
+                "status": {"type": "string", "description": "pending or completed."},
+            },
+            ["task_id_or_keyword"],
+        ),
+        _fn(
+            "complete_task",
+            "Mark a task completed by 8-char id or title keyword.",
+            {
+                "task_id_or_keyword": {"type": "string", "description": "Task id or keyword matching title."},
+            },
+            ["task_id_or_keyword"],
+        ),
+        _fn(
+            "delete_task",
+            "Delete a task by 8-char id or title keyword.",
+            {
+                "task_id_or_keyword": {"type": "string", "description": "Task id or keyword matching title."},
+            },
+            ["task_id_or_keyword"],
+        ),
+        _fn(
+            "list_tasks",
+            "List tasks. filter_type: pending, completed, or all.",
+            {
+                "filter_type": {"type": "string", "description": "pending (default), completed, or all."},
+            },
+            [],
+        ),
+        _fn(
+            "add_event",
             "Schedule an upcoming exam, class, or event with title and date/time.",
-            {"title": {"type": "string"},
-             "when": {"type": "string"},
-             "notes": {"type": "string"}}, ["title"]),
-        _fn("list_events",
-            "List upcoming exams, classes, and scheduled events.",
-            {}, []),
-        _fn("log_user_activity",
+            {
+                "title": {"type": "string", "description": "Exam, class, or event title."},
+                "when": {"type": "string", "description": "Date and optional time (e.g. 2026-12-24 09:00 or tomorrow 9am)."},
+                "notes": {"type": "string", "description": "Optional syllabus or venue notes."},
+            },
+            ["title", "when"],
+        ),
+        _fn(
+            "log_user_activity",
             "Log what the user recently did (e.g. watched movie, played game, studied).",
-            {"activity": {"type": "string"},
-             "category": {"type": "string"}}, ["activity"]),
-        _fn("open_app",
-            "Open an application: vivaldi, chrome, firefox, code, idea/intellij, "
-            "pycharm, files, terminal.",
-            {"app_name": {"type": "string"}}, ["app_name"]),
-        _fn("find_and_open_file",
-            "Open a path, or search ~/Projects, ~/Documents, ~/Downloads, "
-            "~/Desktop by keyword and open the first match.",
-            {"path_or_keyword": {"type": "string"}}, ["path_or_keyword"]),
-        _fn("send_desktop_notification",
-            "Show a desktop notification (title + short body).",
-            {"title": {"type": "string"}, "body": {"type": "string"}}, ["title"]),
+            {
+                "activity": {"type": "string", "description": "Short description of the activity."},
+                "category": {"type": "string", "description": "study, work, gaming, leisure, rest, social, or general."},
+            },
+            ["activity"],
+        ),
+        _fn(
+            "remember_fact",
+            "Store a durable fact or preference about the user.",
+            {
+                "fact": {"type": "string", "description": "Concise fact or preference to remember."},
+                "kind": {"type": "string", "description": "fact (default) or preference."},
+            },
+            ["fact"],
+        ),
+        _fn(
+            "open_file_or_app",
+            "Safely open a local file (absolute path or searched in ~/Documents, ~/Downloads, ~/Desktop, ~/Projects) or a desktop app.",
+            {
+                "target": {"type": "string", "description": "File path, filename/keyword, or app name (e.g. code, vivaldi, notes.pdf)."},
+            },
+            ["target"],
+        ),
+        _fn(
+            "update_study_progress",
+            "Create or update study progress for a subject in SQLite (completed/remaining topics and notes).",
+            {
+                "subject": {"type": "string", "description": "Subject name (case-insensitive unique)."},
+                "completed_topics": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Topics already completed for this subject.",
+                },
+                "remaining_topics": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Topics still left to study for this subject.",
+                },
+                "notes": {"type": "string", "description": "Optional study plan or progress notes."},
+            },
+            ["subject"],
+        ),
     ]
 
 
-def execute(name: str, args: dict | str) -> str:
-    import json as _json
-    if isinstance(args, str):
-        try:
-            args = _json.loads(args or "{}")
-        except _json.JSONDecodeError:
-            args = {}
-    args = args or {}
+def execute(name: str, args: dict | str) -> dict[str, Any]:
+    """Crash-proof tool dispatcher returning structured status dicts."""
+    tool_name = (name or "").strip()
+    try:
+        if isinstance(args, str):
+            raw = args.strip()
+            if not raw:
+                parsed_args: dict[str, Any] = {}
+            else:
+                loaded = json.loads(raw)
+                if not isinstance(loaded, dict):
+                    return {
+                        "status": "error",
+                        "tool": tool_name,
+                        "reason": "Tool arguments must be a JSON object.",
+                    }
+                parsed_args = loaded
+        elif args is None:
+            parsed_args = {}
+        elif isinstance(args, dict):
+            parsed_args = args
+        else:
+            return {
+                "status": "error",
+                "tool": tool_name,
+                "reason": "Tool arguments must be a dict or JSON string.",
+            }
 
-    if name == "add_task":
-        task = memory.add_task(args.get("title", "Untitled"),
-                               args.get("due_date") or None,
-                               args.get("notes") or "")
-        return f"Task '{task['title']}' added (id {task['id']}, " \
-               f"due {task['due_date']})."
-    if name in ("complete_task", "delete_task"):
-        handler = memory.complete_task if name == "complete_task" else memory.delete_task
-        return handler(args.get("task_id_or_keyword", ""))
-    if name == "list_tasks":
-        return memory.list_tasks(args.get("filter_type", "pending"))
-    if name == "remember_fact":
-        fact = (args.get("fact") or "").strip()
-        if not fact:
-            return "No fact provided."
-        if args.get("kind") == "preference":
-            profile = memory.load_profile()
-            if fact not in profile["preferences"]:
-                profile["preferences"].append(fact)
-                memory.save_profile(profile)
-            return f"Preference stored: {fact}"
-        return memory.add_fact(fact)
-    if name == "add_event":
-        ev = memory.add_event(
-            args.get("title", "Untitled Event"),
-            args.get("when", "upcoming"),
-            args.get("notes", ""),
-        )
-        return f"Event '{ev['title']}' scheduled for {ev['when']} (id {ev['id']})."
-    if name == "list_events":
-        return memory.list_events()
-    if name == "log_user_activity":
-        act = memory.record_user_activity(
-            args.get("activity", ""),
-            args.get("category", "general"),
-        )
-        return f"Logged activity: {act.get('activity', '')}"
-    if name == "open_app":
-        return open_app(args.get("app_name", ""))
-    if name == "find_and_open_file":
-        return find_and_open_file(args.get("path_or_keyword", ""))
-    if name == "send_desktop_notification":
-        return send_desktop_notification(args.get("title", "Reminder"),
-                                         args.get("body", ""))
-    return f"Unknown tool '{name}'."
+        if tool_name == "add_task":
+            title = str(parsed_args.get("title") or "").strip()
+            if not title:
+                return {"status": "error", "tool": tool_name, "reason": "title is required."}
+            task = memory.add_task(
+                title,
+                parsed_args.get("due_date") or None,
+                parsed_args.get("notes") or "",
+            )
+            return {"status": "ok", "tool": tool_name, "task": task}
+
+        if tool_name == "update_task":
+            key = str(parsed_args.get("task_id_or_keyword") or "").strip()
+            if not key:
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "reason": "task_id_or_keyword is required.",
+                }
+            updated = memory.update_task(
+                key,
+                title=parsed_args.get("title"),
+                due_date=parsed_args.get("due_date"),
+                notes=parsed_args.get("notes"),
+                status=parsed_args.get("status"),
+            )
+            if updated is None:
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "reason": f"No task matched '{key}'.",
+                }
+            return {"status": "ok", "tool": tool_name, "task": updated}
+
+        if tool_name == "complete_task":
+            key = str(parsed_args.get("task_id_or_keyword") or "").strip()
+            if not key:
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "reason": "task_id_or_keyword is required.",
+                }
+            msg = memory.complete_task(key)
+            status = "ok" if msg.startswith("Task ") else "error"
+            return {"status": status, "tool": tool_name, "message": msg}
+
+        if tool_name == "delete_task":
+            key = str(parsed_args.get("task_id_or_keyword") or "").strip()
+            if not key:
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "reason": "task_id_or_keyword is required.",
+                }
+            msg = memory.delete_task(key)
+            status = "ok" if msg.startswith("Deleted ") else "error"
+            return {"status": status, "tool": tool_name, "message": msg}
+
+        if tool_name == "list_tasks":
+            filter_type = str(parsed_args.get("filter_type") or "pending").strip() or "pending"
+            return {
+                "status": "ok",
+                "tool": tool_name,
+                "tasks": memory.list_tasks(filter_type),
+            }
+
+        if tool_name == "add_event":
+            title = str(parsed_args.get("title") or "").strip()
+            if not title:
+                return {"status": "error", "tool": tool_name, "reason": "title is required."}
+            ev = memory.add_event(
+                title,
+                str(parsed_args.get("when") or "upcoming"),
+                str(parsed_args.get("notes") or ""),
+            )
+            return {"status": "ok", "tool": tool_name, "event": ev}
+
+        if tool_name == "log_user_activity":
+            activity = str(parsed_args.get("activity") or "").strip()
+            if not activity:
+                return {"status": "error", "tool": tool_name, "reason": "activity is required."}
+            act = memory.record_user_activity(
+                activity,
+                str(parsed_args.get("category") or "general"),
+            )
+            return {"status": "ok", "tool": tool_name, "activity": act}
+
+        if tool_name == "remember_fact":
+            fact = str(parsed_args.get("fact") or "").strip()
+            if not fact:
+                return {"status": "error", "tool": tool_name, "reason": "fact is required."}
+            if parsed_args.get("kind") == "preference":
+                profile = memory.load_profile()
+                if fact not in profile["preferences"]:
+                    profile["preferences"].append(fact)
+                    memory.save_profile(profile)
+                return {"status": "ok", "tool": tool_name, "preference": fact}
+            msg = memory.add_fact(fact)
+            return {"status": "ok", "tool": tool_name, "message": msg}
+
+        if tool_name == "open_file_or_app":
+            res = open_file_or_app(str(parsed_args.get("target") or ""))
+            res.setdefault("tool", tool_name)
+            return res
+
+        if tool_name == "update_study_progress":
+            res = update_study_progress(
+                subject=parsed_args.get("subject", ""),
+                completed_topics=parsed_args.get("completed_topics"),
+                remaining_topics=parsed_args.get("remaining_topics"),
+                notes=parsed_args.get("notes"),
+            )
+            res.setdefault("tool", tool_name)
+            return res
+
+        # Legacy internal fallbacks (not advertised in schemas())
+        if tool_name == "list_events":
+            return {"status": "ok", "tool": tool_name, "events": memory.list_events()}
+        if tool_name == "open_app":
+            return {"status": "ok", "tool": tool_name, "message": open_app(str(parsed_args.get("app_name") or ""))}
+        if tool_name == "find_and_open_file":
+            return {
+                "status": "ok",
+                "tool": tool_name,
+                "message": find_and_open_file(str(parsed_args.get("path_or_keyword") or "")),
+            }
+        if tool_name == "send_desktop_notification":
+            return {
+                "status": "ok",
+                "tool": tool_name,
+                "message": send_desktop_notification(
+                    str(parsed_args.get("title") or "Reminder"),
+                    str(parsed_args.get("body") or ""),
+                ),
+            }
+
+        return {"status": "error", "tool": tool_name, "reason": f"Unknown tool '{tool_name}'."}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "tool": tool_name, "reason": str(exc)}

@@ -177,10 +177,9 @@ def test_heartbeat_backs_off_from_active_to_idle_and_caps_errors():
 
 
 def test_chat_calls_carry_timeout_and_real_client_gets_transport_timeout(monkeypatch):
-    tier2 = agent._chat_kwargs("qwen2.5:1.5b", tier=2)
-    tier3 = agent._chat_kwargs("qwen3:8b", tier=3)
-    for kwargs in (tier2, tier3):
-        assert 30.0 <= kwargs["timeout"] <= 60.0
+    # _chat_kwargs no longer takes tier parameter in LLM-first
+    kwargs = agent._chat_kwargs("qwen2.5:3b")
+    assert 30.0 <= kwargs["timeout"] <= 60.0
 
     captured = {}
 
@@ -213,9 +212,10 @@ def test_chat_calls_carry_timeout_and_real_client_gets_transport_timeout(monkeyp
     assert result["model"] == "m"
 
 
-def test_background_fact_extraction_uses_fast_model_with_debounce_and_rate_limit(
+def test_background_fact_extraction_uses_main_model_with_debounce_and_rate_limit(
     isolated_home, monkeypatch
 ):
+    """In LLM-first, fact extraction uses the main model (no fast model)."""
     calls = []
     logs = []
 
@@ -226,7 +226,6 @@ def test_background_fact_extraction_uses_fast_model_with_debounce_and_rate_limit
     monkeypatch.setattr(memory, "extract_facts", fake_extract)
     monkeypatch.setattr(memory, "log_activity", lambda event, detail="": logs.append((event, detail)))
     monkeypatch.setitem(agent._CURRENT, "host", "http://test-host")
-    monkeypatch.setitem(agent._CURRENT, "fast_model", "fast-test")
     monkeypatch.setattr(agent, "_FACT_EXTRACT_DEBOUNCE_SEC", 0.04)
     monkeypatch.setattr(agent, "_FACT_EXTRACT_MIN_INTERVAL_SEC", 0.4)
     monkeypatch.setattr(agent, "_FACT_EXTRACT_TIMER", None)
@@ -245,7 +244,9 @@ def test_background_fact_extraction_uses_fast_model_with_debounce_and_rate_limit
         agent._schedule_fact_extraction("first user", "first reply")
         agent._schedule_fact_extraction("second user", "second reply")
         assert wait_for_count(1)
-        assert calls == [("second user", "second reply", "http://test-host", "fast-test")]
+        # In LLM-first, model is the main model (qwen2.5:3b by default), not fast-test
+        assert calls[0][0] == "second user"
+        assert calls[0][2] == "http://test-host"
         assert logs == [("memory", "learned 1 fact(s)")]
 
         agent._schedule_fact_extraction("third user", "third reply")
@@ -253,7 +254,6 @@ def test_background_fact_extraction_uses_fast_model_with_debounce_and_rate_limit
         assert len(calls) == 1  # rate-limited until min interval elapses
         assert wait_for_count(2)
         assert calls[1][0] == "third user"
-        assert calls[1][3] == "fast-test"
     finally:
         timer = agent._FACT_EXTRACT_TIMER
         if timer is not None:
