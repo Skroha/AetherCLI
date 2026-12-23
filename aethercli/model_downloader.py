@@ -13,10 +13,10 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-MODEL_URL = "https://huggingface.co/rohan44/aether-3b-gguf/resolve/main/Aether-3b.gguf"
+MODEL_URL = "https://huggingface.co/rohan44/aether-3b-gguf/resolve/main/aether_3b_v3.gguf"
 MODEL_DIR = Path.home() / ".aether-cli" / "models"
-MODEL_PATH = MODEL_DIR / "Aether-3b.gguf"
-PART_PATH = MODEL_DIR / "Aether-3b.gguf.part"
+MODEL_PATH = MODEL_DIR / "aether_3b_v3.gguf"
+PART_PATH = MODEL_DIR / "aether_3b_v3.gguf.part"
 MIN_MODEL_SIZE = 500 * 1024 * 1024  # 500 MB minimum
 
 
